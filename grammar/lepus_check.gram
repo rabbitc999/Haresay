@@ -1,0 +1,1034 @@
+/* Lepus 纯语法检查文法 —— 由 grammar/strip_grammar.py 从官方 lepus.gram 生成。
+ * 只保留词法声明与产生式，语义动作已剥离；供 HareParse 生成 Rust parser。
+ * 请勿手工修改：改文法请改 Lepus 源仓库的 lepus.gram 后重新生成。 */
+%mode ielr
+%tree
+%expect 104
+%start program
+
+/* lepus_token.gram —— LEPUS 语言的词法声明（从 lepus.gram 抽出的 %trivia / %token / %identifier / %space / %right / %left）。由 lepus.gram 通过 %include 引入。 */
+%identifier "[A-Za-z_][A-Za-z0-9_]*"
+%space " \t\r\n"
+%token regex NUMBER "[0-9]+"
+
+%trivia "//[^\n]*"
+%trivia "/\\*[\\s\\S]*?\\*/"
+
+%token ANNOTATION "@annotation"
+%token AT "@"
+
+/* 编译期注解（编译器保留名）：取代原 `#` 前缀编译器指令。这些名字不可被
+ * 用户 `@annotation` 声明遮蔽；`res`（宏泛型推导来源）与 `ret`（@Borrow 目标）
+ * 属于各自上下文的保留名，由语义层核对。词法按最长匹配先于 `AT` 登记。 */
+%token CT_MOVE_ONLY "@MoveOnly"
+%token CT_COPY_ONLY "@CopyOnly"
+%token CT_OPERATOR_DERIVE "@OperatorDerive"
+%token CT_OPERATOR_RIGHT "@OperatorRight"
+%token CT_BORROW "@Borrow"
+%token CT_STATIC_SOURCE "@StaticSource"
+%token CT_NATIVE "@Native"
+%token CT_EXPORT "@Export"
+
+/* 编译期 AST 宏：关键字单独登记，调用名保留美元前缀。 */
+%token MACRO_DEFINE "$macro"
+%token MACRO_REPLACE "$replace"
+%token MACRO_REPLACE_END "@!macroreplaceend"
+%token MACRO_BODY "@!macrobody"
+%token MACRO_ITEM "@!macroitem"
+%token MACRO_MEMBER "@!macromember"
+%token MACRO_MATCH "$match"
+%token MACRO_ELSE "$else"
+%token MACRO_ELIF "$elif"
+%token MACRO_ELSE_IF "$else_if"
+%token MACRO_IMPLEMENT "$implement"
+%token MACRO_REGEX "$regex"
+%token MACRO_FOR "$for"
+%token MACRO_WHILE "$while"
+%token MACRO_LOOP "$loop"
+%token MACRO_BREAK "$break"
+%token MACRO_CONTINUE "$continue"
+%token MACRO_SET "$set"
+%token MACRO_LET "$let"
+%token MACRO_IF "$if"
+%token MACRO_IS "is"
+%token MACRO_EXPR "expr"
+%token MACRO_IDENT "ident"
+%token MACRO_BLOCK "block"
+%token MACRO_STMT "stmt"
+%token MACRO_PATTERN "pattern"
+%token MACRO_PARSE_EXPR "@!macroparse_expr"
+%token MACRO_PARSE_IDENT "@!macroparse_ident"
+%token MACRO_PARSE_TYPE "@!macroparse_type"
+%token MACRO_PARSE_BLOCK "@!macroparse_block"
+%token MACRO_PARSE_STMT "@!macroparse_stmt"
+%token MACRO_PARSE_PATTERN "@!macroparse_pattern"
+/* 宏调用名：支持限定名（`$std::core::assert`）—— 名字被同名的函数 / 变量挡住，或者想
+ * 明确点名某个模块时用。模块路径怎么切由语义层决定（从最长的模块前缀往下试）。 */
+%token regex MACRO_NAME "\\$[A-Za-z_][A-Za-z0-9_]*(::[A-Za-z_][A-Za-z0-9_]*)*(@![0-9]+)?"
+%token regex MACRO_FRAGMENT "@!macrofragment[0-9]+_[0-9]+"
+
+%token STRUCT "struct"
+%token OPCODE "opcode"
+%token ENUM "enum"
+%token INT8 "int8"
+%token INT16 "int16"
+%token INT32 "int32"
+%token INT64 "int64"
+%token VOID "void"
+%token BOOL "bool"
+%token CHAR_T "char"
+%token TRUE "true"
+%token FALSE "false"
+%token NULL_PTR "null"
+%token CONST "const"
+%token MUT "mut"
+%token NEW "new"
+%token EXPORT "export"
+%token DROP "drop"
+%token STATIC "static"
+%token FN "fn"
+%token LET "let"
+%token CELL "cell"
+%token ARC "arc"
+%token WEAK "weak"
+%token ATOM "atom"
+%token RWLOCK "rwlock"
+%token COPY "copy"
+%token MOVE "move"
+%token INLINE "inline"
+%token IMPL "impl"
+%token TYPE_KW "type"
+%token UNSAFE "unsafe"
+%token MODULE "module"
+%token IMPORT "import"
+%token CAST_KW "cast"
+%token UINT8 "uint8"
+%token UINT16 "uint16"
+%token UINT32 "uint32"
+%token UINT64 "uint64"
+%token FLOAT32 "float32"
+%token FLOAT64 "float64"
+%token IF "if"
+%token ELIF "elif"
+%token ELSE "else"
+%token WHILE "while"
+%token FOR "for"
+%token IN "in"
+%token LOOP "loop"
+%token RETURN "return"
+%token MATCH "match"
+%token BREAK "break"
+%token YIELD "yield"
+%token CONTINUE "continue"
+%token DEFER "defer"
+%token SCOPE_EXIT "scope"
+%token WILDCARD "_"
+%token TRAIT "trait"
+%token INTERFACE "interface"
+%token TYPE_TAG "__typeTag"
+%token RAW_SIZE "__rawSize"
+%token RAW_ALIGN "__rawAlign"
+%token INCREMENT "++"
+%token DECREMENT "--"
+%token PLUS "+"
+%token MINUS "-"
+%token STAR "*"
+%token SLASH "/"
+%token PERCENT "%"
+%token ASSIGN "="
+%token ADD_ASSIGN "+="
+%token SUB_ASSIGN "-="
+%token MUL_ASSIGN "*="
+%token DIV_ASSIGN "/="
+%token MOD_ASSIGN "%="
+%token AND_ASSIGN "&="
+%token OR_ASSIGN "\|="
+%token XOR_ASSIGN "^="
+%token SHL_ASSIGN "<<="
+%token SHR_ASSIGN ">>="
+%token EQ "=="
+%token NE "!="
+%token LE "<="
+%token GE ">="
+%token LT "<"
+%token GT ">"
+%token AND "&&"
+%token OR "\|\|"
+%token NOT "!"
+%token ARROW "->"
+/* 区间字面量：`..=` 必须比 `..` 先作为一个完整 token 识别，
+ * 否则闭区间的 `=` 会被误读成赋值。 */
+%token ELLIPSIS "..."
+%token DOUBLE_DOT_ASSIGN "..="
+%token DOUBLE_DOT ".."
+%token DOT "."
+%token LPAREN "("
+%token RPAREN ")"
+%token LBRACE "{"
+%token RBRACE "}"
+%token LBRACKET "["
+%token RBRACKET "]"
+%token SEMI ";"
+%token COMMA ","
+%token COLON ":"
+%token SCOPE "::"
+%token AMP "&"
+%token PIPE "\|"
+%token CARET "^"
+%token TILDE "~"
+%token SHL "<<"
+%token SHR ">>"
+%token FATARROW "=>"
+%token QUESTION "?"
+
+%token regex FLIT   "[0-9]+(\\.[0-9]+([eE][-+]?[0-9]+)?|[eE][-+]?[0-9]+)[f]?|[0-9]+f"
+%token regex ULIT   "[0-9]+u"
+%token regex HEXLIT "0[xX][A-Za-z0-9_]*"
+%token regex BINLIT "[bB]_?[0-9][A-Za-z0-9_]*"
+%token regex STRING "\"([^\"\\\\]|\\\\.)*\""
+%token regex CHRLIT "'([^'\\\\]|\\\\.)+'"
+
+/* VARIABLE 单独排在最低一级：函数类型后接变量名时必须归约成类型，
+ * 后接 `{` 时必须移进函数体，二者靠这一级区分。 */
+%left VARIABLE
+%right FN TILDE SEMI CONST MUT NOT
+/* `IN` 与比较运算同级：`x in (a,b)` 是布尔成员判断（见 rel_expr）。
+ * 它的优先级高于 VARIABLE，使 `for (x in ...)` 在合并状态里按移进走
+ * for-in 产生式，而不是把循环变量先归约成表达式。 */
+%left OR AND PIPE CARET AMP EQ NE LT LE GT GE IN SHL SHR PLUS MINUS STAR SLASH PERCENT AT ANNOTATION LPAREN LBRACKET LBRACE
+
+/* f 后紧跟双引号的词法归一化标记，不登记 f 为关键字。 */
+%token FSTRING "__lepus_fstring"
+%token TYPECHECK "__lepus_typecheck"
+
+/* 容器类型实参边界由词法后处理产生。 */
+%token TYPE_ARGS_BEGIN ""
+%token TYPE_ARGS_END ""
+%token RAW_STAR ""
+/* 后置引用修饰符：词法后处理把 `& mut` / `& const` 合并成单 token，
+ * 避免 `name_token &` 在语句开头被误当位与表达式（`name_token &mut` 无此歧义）。 */
+%token REF_MUT "&mut"
+%token REF_CONST "&const"
+%token REF_CELL "&cell"
+%token REF_ARC "&arc"
+%token REF_WEAK "&weak"
+%token REF_ATOM "&atom"
+%token REF_RWLOCK "&rwlock"
+
+%posttokens include "type_argument_tokens.rs"
+
+/* 显式闭包类型选择使用独立边界，避免与容器类型归约混淆。 */
+%token CLOSURE_ARGS_BEGIN "@!<"
+%token CLOSURE_ARGS_END "@!>"
+
+program := top_list
+| MACRO_PARSE_EXPR expr
+| MACRO_PARSE_IDENT name_token
+| MACRO_PARSE_TYPE type
+| MACRO_PARSE_BLOCK block
+| MACRO_PARSE_STMT stmt
+| MACRO_PARSE_PATTERN match_patterns
+| MACRO_PARSE_PATTERN WILDCARD   ;
+top_list := %empty
+| top_list top   ;
+top := annotation_decl
+| annotation_list top_decl
+| top_decl   ;
+top_decl := struct_decl type_decl_end
+| top_macro_loop
+| macro_loop_action
+| top_macro_if
+| macro_let
+| macro_definition
+| macro_call SEMI
+| opcode_decl type_decl_end
+| CT_MOVE_ONLY opcode_decl type_decl_end
+| CT_MOVE_ONLY struct_decl type_decl_end
+| CT_MOVE_ONLY enum_decl type_decl_end
+| switch_directives struct_decl type_decl_end
+| MODULE module_name SEMI
+| IMPORT module_name SEMI
+| enum_decl type_decl_end
+| trait_decl type_decl_end
+| legacy_interface_decl type_decl_end
+| impl_decl type_decl_end
+| func_def
+| UNSAFE func_def
+| UNSAFE host_func_decl
+| CT_EXPORT LPAREN STRING RPAREN func_def
+| INLINE func_def
+| INLINE UNSAFE func_def
+| EXPORT func_def
+| ct_annotations func_def
+| ct_annotations INLINE func_def
+| ct_annotations EXPORT func_def
+| ct_annotations CT_NATIVE LPAREN STRING COMMA STRING COMMA STRING RPAREN abi_func
+| ct_annotations INLINE CT_NATIVE LPAREN STRING COMMA STRING COMMA STRING RPAREN abi_func
+| host_func_decl
+| CT_NATIVE LPAREN STRING COMMA STRING COMMA STRING RPAREN abi_func
+| INLINE CT_NATIVE LPAREN STRING COMMA STRING COMMA STRING RPAREN abi_func
+| host_type_decl
+| host_impl_decl
+| operator_def
+| global_decl    ;
+type_decl_end := %empty
+| SEMI   ;
+ct_annotations := ct_annotation
+| ct_annotations ct_annotation   ;
+ct_annotation := CT_BORROW LPAREN lifetime_target COMMA lifetime_name RPAREN
+| CT_BORROW LPAREN lifetime_target COMMA LBRACKET lifetime_names RBRACKET RPAREN
+| CT_STATIC_SOURCE LPAREN lifetime_name RPAREN
+;
+lifetime_names := lifetime_name
+| lifetime_names COMMA lifetime_name   ;
+lifetime_name := name_token   ;
+lifetime_target := name_token   ;
+switch_directives := switch_directive
+| switch_directives switch_directive   ;
+switch_directive := CT_OPERATOR_DERIVE LPAREN name_token RPAREN
+| CT_OPERATOR_RIGHT LPAREN name_token RPAREN   ;
+opcode_decl := OPCODE name_token LBRACE opcode_methods RBRACE
+;
+opcode_methods := %empty
+| opcode_methods opcode_method   ;
+opcode_method := NEW ASSIGN module_name SEMI
+| DROP ASSIGN module_name SEMI
+| COPY ASSIGN module_name SEMI
+| member   ;
+annotation_decl := ANNOTATION module_name
+| ANNOTATION module_name LPAREN annotation_params RPAREN
+;
+annotation_params := %empty
+| annotation_param_items   ;
+annotation_param_items := annotation_param
+| annotation_param_items COMMA annotation_param   ;
+annotation_param := name_token COLON element_type
+| name_token COLON element_type ASSIGN expr
+;
+annotation_list := annotation_use
+| annotation_list annotation_use   ;
+annotation_use := AT module_name
+| AT module_name LPAREN annotation_args RPAREN   ;
+annotation_args := %empty
+| annotation_arg_items   ;
+annotation_arg_items := annotation_arg
+| annotation_arg_items COMMA annotation_arg   ;
+annotation_arg := expr
+| name_token COLON expr   ;
+module_name := name_token
+| module_name SCOPE name_token   ;
+legacy_interface_decl := INTERFACE name_token LBRACE trait_member_list RBRACE
+| INTERFACE name_token COLON trait_list LBRACE trait_member_list RBRACE
+;
+trait_decl := TRAIT name_token LBRACE trait_member_list RBRACE
+| TRAIT name_token COLON trait_list LBRACE trait_member_list RBRACE
+;
+trait_member_list := %empty
+| trait_member_list trait_member
+| trait_member_list trait_macro_if   ;
+trait_member := annotation_list trait_member_decl
+| trait_member_decl   ;
+trait_member_decl := STATIC FN VARIABLE LPAREN param_list RPAREN fn_result SEMI
+| TYPE_KW name_token SEMI
+| FN VARIABLE LPAREN param_list RPAREN fn_result SEMI
+| FN VARIABLE LPAREN param_list RPAREN fn_result block
+| FN DROP LPAREN param_list RPAREN fn_result SEMI
+| FN DROP LPAREN param_list RPAREN fn_result block
+| FN COPY LPAREN param_list RPAREN fn_result SEMI
+| FN COPY LPAREN param_list RPAREN fn_result block
+| type name_token SEMI
+| macro_call SEMI   ;
+trait_list := name_token
+| trait_list COMMA name_token      ;
+type := builtin_type
+| name_token
+| qualified_ref
+| container_type
+| tuple_type
+| type RAW_STAR
+| type RAW_STAR MUT
+| type REF_ARC
+| type REF_WEAK
+| type REF_ATOM
+| type REF_RWLOCK
+| function_type %prec FN
+| LPAREN function_type RPAREN %prec FN   ;
+tuple_type := LPAREN tuple_items RPAREN   ;
+tuple_items := tuple_item COMMA tuple_item
+| tuple_items COMMA tuple_item   ;
+tuple_item := expr
+| band_expr AMP
+| builtin_type
+| container_type
+| function_type
+| ptr_type   ;
+element_type := type
+| array_type
+| type AMP
+| type REF_CONST
+| type REF_MUT
+| type REF_CELL   ;
+container_type := name_token TYPE_ARGS_BEGIN closure_type_arguments TYPE_ARGS_END
+| qualified_ref TYPE_ARGS_BEGIN closure_type_arguments TYPE_ARGS_END
+;
+builtin_type := INT8
+| INT16
+| INT32
+| INT64
+| UINT8
+| UINT16
+| UINT32
+| UINT64
+| FLOAT64
+| FLOAT32
+| BOOL
+| CHAR_T
+| VOID
+;
+ptr_type := type AMP
+| array_type AMP
+| type REF_CONST
+| type REF_MUT
+| array_type REF_CONST
+| array_type REF_MUT
+| type REF_CELL
+| array_type REF_CELL
+;
+array_type := type LBRACKET RBRACKET   ;
+struct_decl := STRUCT name_token LBRACE member_list RBRACE
+| STRUCT name_token COLON trait_list LBRACE member_list RBRACE
+| STRUCT name_token name_token LBRACE member_list RBRACE
+| STRUCT name_token name_token COLON trait_list LBRACE member_list RBRACE
+;
+enum_decl := ENUM name_token LBRACE enum_variant_list RBRACE
+| ENUM name_token LBRACE enum_variant_list SEMI member_list RBRACE
+| ENUM name_token COLON trait_list LBRACE enum_variant_list SEMI member_list RBRACE
+;
+enum_variant_list := enum_variant
+| enum_variant_list COMMA enum_variant
+;
+enum_variant := name_token
+| name_token LPAREN param_list RPAREN   ;
+impl_name := module_name
+| qualified_ref   ;
+impl_decl := IMPL impl_name LBRACE impl_member_list RBRACE
+| IMPL impl_name FOR impl_name LBRACE impl_member_list RBRACE
+| IMPL NOT impl_name FOR impl_name LBRACE impl_member_list RBRACE
+;
+impl_member_list := %empty
+| impl_member_list impl_member
+| impl_member_list macro_call SEMI
+| impl_member_list member_macro_if   ;
+impl_member := annotation_list impl_member_decl
+| impl_member_decl   ;
+impl_member_decl := FN VARIABLE LPAREN param_list RPAREN fn_result block
+| FN DROP LPAREN param_list RPAREN fn_result block
+| FN COPY LPAREN param_list RPAREN fn_result block
+| STATIC FN VARIABLE LPAREN param_list RPAREN fn_result block
+| TYPE_KW name_token ASSIGN element_type SEMI
+;
+member_list := %empty
+| member_list member
+| member_list member_macro_if   ;
+member := annotation_list member_decl
+| member_decl   ;
+member_decl := LET name_token ASSIGN expr SEMI
+| type name_token SEMI
+| array_type name_token SEMI
+| type name_token array_dimensions SEMI
+| TYPE_KW name_token ASSIGN element_type SEMI
+| ptr_type name_token SEMI
+| STATIC type name_token SEMI
+| STATIC ptr_type name_token SEMI
+| macro_call SEMI   ;
+OPNAME := PLUS       | MINUS
+| STAR       | SLASH
+| PERCENT    | EQ
+| NE         | LT
+| LE         | GT
+| GE        | AMP
+| PIPE      | CARET
+| SHL       | SHR     ;
+operator_def := type name_token OPNAME LPAREN param COMMA param RPAREN block
+;
+func_def := fn_named   ;
+host_type_decl := TYPE_KW name_token ASSIGN type SEMI
+| TYPE_KW name_token ASSIGN ptr_type SEMI
+;
+host_func_decl := FN VARIABLE LPAREN param_list RPAREN fn_result SEMI
+| FN YIELD LPAREN param_list RPAREN fn_result SEMI
+;
+abi_func := UNSAFE abi_func
+| FN VARIABLE LPAREN param_list RPAREN abi_result_spec abi_brackets SEMI
+;
+abi_result_spec := %empty
+| ARROW type %prec LBRACKET
+| ARROW ptr_type
+| ARROW function_type   ;
+abi_brackets := %empty
+| abi_brackets LBRACKET RBRACKET
+| abi_brackets LBRACKET STRING RBRACKET
+| abi_brackets LBRACKET name_token RBRACKET
+| abi_brackets LBRACKET name_token COMMA STRING RBRACKET   ;
+host_impl_decl := IMPL type COLON name_token ASSIGN name_token SEMI
+| IMPL ptr_type COLON name_token ASSIGN name_token SEMI
+;
+function_type := fn_signature   ;
+fn_signature := type FN LPAREN function_params RPAREN
+| ptr_type FN LPAREN function_params RPAREN
+| LPAREN array_type RPAREN FN LPAREN function_params RPAREN
+| LPAREN function_type RPAREN FN LPAREN function_params RPAREN   ;
+fn_result_type := type %prec FN
+| ptr_type %prec FN
+| array_type %prec FN
+| function_type %prec FN
+| FN LPAREN function_params RPAREN ARROW fn_result_type %prec FN
+| LPAREN FN LPAREN function_params RPAREN ARROW fn_result_type RPAREN %prec FN   ;
+fn_result := %empty
+| ARROW fn_result_type
+| ARROW WILDCARD   ;
+fn_named := FN VARIABLE LPAREN param_list RPAREN fn_result block
+;
+function_params := %empty
+| function_params_nonempty   ;
+function_params_nonempty := function_param
+| function_params_nonempty COMMA function_param
+;
+function_param := param
+| type
+| ptr_type
+| array_type
+| type ELLIPSIS
+| ptr_type ELLIPSIS   ;
+param_list := %empty
+| param_list_nonempty   ;
+param_list_nonempty := param
+| param_list_nonempty COMMA param   ;
+param := type name_token ASSIGN expr
+| ptr_type name_token ASSIGN expr
+| array_type name_token ASSIGN expr
+| type name_token LBRACKET RBRACKET ASSIGN expr
+| type name_token
+| type ELLIPSIS name_token
+| ptr_type name_token
+| ptr_type ELLIPSIS name_token
+| array_type name_token
+| type name_token LBRACKET RBRACKET
+| CT_MOVE_ONLY type name_token
+| CT_COPY_ONLY type name_token   ;
+global_decl := type declarator_list SEMI
+| ptr_type declarator_list SEMI
+| CONST type declarator_list SEMI
+| CONST ptr_type declarator_list SEMI
+| LET declarator_list SEMI
+| LET MUT declarator_list SEMI
+| LET CELL declarator_list SEMI
+| LET name_token COLON element_type ASSIGN expr SEMI
+| LET name_token COLON element_type SEMI
+| LET MUT name_token COLON element_type ASSIGN expr SEMI
+| LET MUT name_token COLON element_type SEMI
+| LET CELL name_token COLON element_type ASSIGN expr SEMI
+| LET CELL name_token COLON element_type SEMI
+;
+declarator_list := declarator
+| declarator_list COMMA declarator   ;
+array_extent_list := expr
+| array_extent_list COMMA expr   ;
+array_dimensions := LBRACKET array_extent_list RBRACKET
+| array_dimensions LBRACKET array_extent_list RBRACKET   ;
+declarator := name_token
+| name_token array_dimensions
+| name_token ASSIGN expr
+| name_token array_dimensions ASSIGN expr
+| name_token LBRACKET RBRACKET
+| name_token LBRACKET RBRACKET ASSIGN expr
+;
+block := LBRACE RBRACE
+| LBRACE nonempty_stmt_list RBRACE   ;
+nonempty_stmt_list := stmt
+| macro_control
+| nonempty_stmt_list stmt
+| nonempty_stmt_list macro_control   ;
+stmt_list := %empty
+| stmt_list stmt
+| stmt_list macro_control   ;
+stmt := block
+| UNSAFE block
+| decl_stmt
+| DEFER stmt
+| SCOPE_EXIT LPAREN name_token RPAREN block
+| if_stmt
+| while_stmt
+| loop_stmt
+| for_in_stmt
+| for_stmt
+| loop_else
+| expr COLON while_stmt
+| expr COLON loop_stmt
+| expr COLON for_in_stmt
+| expr COLON for_stmt
+| expr COLON loop_else
+| match_stmt %prec SEMI
+| match_stmt SEMI
+| RETURN expr SEMI
+| RETURN tuple_items SEMI
+| RETURN SEMI
+| BREAK SEMI
+| YIELD expr SEMI
+| BREAK name_token SEMI
+| CONTINUE SEMI
+| expression_items SEMI   ;
+match_stmt := MATCH LPAREN expr RPAREN LBRACE match_item_list RBRACE
+;
+match_item_list := %empty
+| match_item_list match_item       ;
+match_item := match_patterns IF expr FATARROW if_block
+| WILDCARD IF expr FATARROW if_block
+| match_patterns FATARROW if_block
+| WILDCARD FATARROW if_block
+;
+match_patterns := match_pattern
+| match_patterns PIPE match_pattern   ;
+match_pattern := bxor_expr
+| WILDCARD LPAREN call_args RPAREN   ;
+decl_stmt := LET LPAREN destructure_items RPAREN ASSIGN expr SEMI
+| fn_named
+| FN VARIABLE LPAREN param_list RPAREN MUT fn_result block
+| FN VARIABLE LPAREN param_list RPAREN COPY fn_result block
+| FN VARIABLE LPAREN param_list RPAREN MOVE fn_result block
+| FN VARIABLE LPAREN param_list RPAREN fn_result SEMI
+| band_expr AMP name_token ASSIGN expr SEMI
+| band_expr AMP name_token ASSIGN expr COMMA declarator_list SEMI
+| type declarator_list SEMI
+| array_type declarator_list SEMI
+| postfix LBRACKET RBRACKET declarator_list SEMI
+| postfix LBRACKET RBRACKET AMP declarator_list SEMI
+| postfix LBRACKET RBRACKET REF_CONST declarator_list SEMI
+| postfix LBRACKET RBRACKET REF_MUT declarator_list SEMI
+| postfix LBRACKET RBRACKET REF_CELL declarator_list SEMI
+| ptr_type declarator_list SEMI
+| CONST type declarator_list SEMI
+| CONST array_type declarator_list SEMI
+| CONST ptr_type declarator_list SEMI
+| LET declarator_list SEMI
+| LET MUT declarator_list SEMI
+| LET CELL declarator_list SEMI
+| LET name_token COLON element_type ASSIGN expr SEMI
+| LET name_token COLON element_type SEMI
+| LET MUT name_token COLON element_type ASSIGN expr SEMI
+| LET MUT name_token COLON element_type SEMI
+| LET CELL name_token COLON element_type ASSIGN expr SEMI
+| LET CELL name_token COLON element_type SEMI
+;
+destructure_items := destructure_binding COMMA destructure_binding
+| destructure_items COMMA destructure_binding   ;
+destructure_binding := name_token
+| WILDCARD
+| LPAREN destructure_items RPAREN   ;
+if_block := block
+| LBRACE expr RBRACE   ;
+if_stmt := IF expr if_block elif_list else_part
+;
+elif_list := %empty
+| elif_list ELIF expr if_block
+| elif_list ELSE IF expr if_block   ;
+else_part := %empty
+| ELSE if_block        ;
+while_stmt := WHILE expr block   ;
+loop_stmt := LOOP block   ;
+for_stmt := FOR LPAREN for_init for_condition SEMI for_update RPAREN if_block
+;
+for_init := SEMI
+| for_expressions SEMI
+| type declarator_list SEMI
+| ptr_type declarator_list SEMI
+| array_type declarator_list SEMI
+| CONST type declarator_list SEMI
+| CONST ptr_type declarator_list SEMI
+| LET declarator_list SEMI
+| LET MUT declarator_list SEMI
+| LET CELL declarator_list SEMI
+;
+for_condition := %empty
+| expr   ;
+for_update := %empty
+| for_expressions   ;
+for_expressions := expr
+| for_expressions COMMA expr   ;
+loop_expr := z_loop_value
+| WHILE expr if_block ELSE if_block
+| z_loop_else_value   ;
+loop_else := for_stmt ELSE if_block
+| for_in_stmt ELSE if_block   ;
+for_in_stmt := FOR LPAREN name_token IN for_in_source RPAREN if_block
+| FOR LPAREN LET name_token IN for_in_source RPAREN if_block
+| FOR LPAREN type name_token IN for_in_source RPAREN if_block
+| FOR LPAREN ptr_type name_token IN for_in_source RPAREN if_block
+| FOR name_token IN for_in_source if_block
+| FOR LET name_token IN for_in_source if_block
+| FOR type name_token IN for_in_source if_block
+| FOR ptr_type name_token IN for_in_source if_block
+;
+for_in_source := expr   ;
+allocation_type := name_token
+| builtin_type   ;
+expr := assign_expr
+| assign_expr DOUBLE_DOT assign_expr
+| assign_expr DOUBLE_DOT_ASSIGN assign_expr   ;
+assign_expr := or_expr
+| ASSIGN assign_expr
+| unary ASSIGN assign_expr
+| unary ADD_ASSIGN assign_expr
+| unary SUB_ASSIGN assign_expr
+| unary MUL_ASSIGN assign_expr
+| unary DIV_ASSIGN assign_expr
+| unary MOD_ASSIGN assign_expr
+| unary AND_ASSIGN assign_expr
+| unary OR_ASSIGN assign_expr
+| unary XOR_ASSIGN assign_expr
+| unary SHL_ASSIGN assign_expr
+| unary SHR_ASSIGN assign_expr   ;
+or_expr := or_expr OR and_expr
+| and_expr               ;
+and_expr := and_expr AND bor_expr
+| bor_expr               ;
+bor_expr := bor_expr PIPE bxor_expr
+| bxor_expr                 ;
+bxor_expr := bxor_expr CARET band_expr
+| band_expr                   ;
+band_expr := band_expr AMP eq_expr
+| eq_expr                 ;
+eq_expr := eq_expr EQ rel_expr
+| eq_expr NE rel_expr
+| eq_expr EQ NULL_PTR
+| eq_expr NE NULL_PTR
+| NULL_PTR EQ rel_expr
+| NULL_PTR NE rel_expr
+| eq_expr EQ builtin_type
+| eq_expr NE builtin_type
+| eq_expr EQ container_type
+| eq_expr NE container_type
+| rel_expr              ;
+rel_expr := rel_expr LT shift_expr
+| rel_expr LE shift_expr
+| rel_expr GT shift_expr
+| rel_expr GE shift_expr
+| rel_expr IN shift_expr
+| shift_expr               ;
+shift_expr := shift_expr SHL add_expr
+| shift_expr SHR add_expr
+| add_expr                  ;
+add_expr := add_expr PLUS mul_expr
+| add_expr MINUS mul_expr
+| mul_expr                  ;
+mul_expr := mul_expr STAR mul_expr2
+| mul_expr SLASH mul_expr2
+| mul_expr PERCENT mul_expr2
+| mul_expr2                    ;
+mul_expr2 := unary   ;
+unary := INCREMENT unary
+| DECREMENT unary
+| NOT unary
+| MOVE postfix
+| MINUS unary
+| PLUS unary
+| TILDE unary
+| STAR unary
+| AMP unary
+| NEW LBRACKET expr RBRACKET
+| NEW allocation_type LPAREN call_args RPAREN
+| NEW allocation_type
+| cast_expr          ;
+cast_expr := LPAREN builtin_type RPAREN unary
+| LPAREN band_expr AMP RPAREN unary
+| LPAREN ptr_type RPAREN unary
+| CAST_KW LT type GT LPAREN expr RPAREN
+| VARIABLE MACRO_IS macro_category %prec FN
+| postfix                         ;
+closure_type_arguments := closure_type_argument
+| closure_type_arguments COMMA closure_type_argument   ;
+closure_type_argument := element_type
+| QUESTION   ;
+postfix := postfix CLOSURE_ARGS_BEGIN closure_type_arguments CLOSURE_ARGS_END
+| postfix INCREMENT
+| postfix DECREMENT
+| postfix LBRACKET array_extent_list RBRACKET
+| postfix QUESTION
+| postfix LBRACKET expr COLON expr RBRACKET
+| postfix LBRACKET expr COLON RBRACKET
+| postfix DOT name_token
+| postfix ARROW name_token
+| postfix DOT DROP
+| postfix ARROW DROP
+| postfix DOT OPCODE
+| postfix DOT TYPE_KW
+| postfix ARROW OPCODE
+| postfix LPAREN call_args RPAREN
+| primary                          ;
+call_args := %empty
+| call_args_nonempty   ;
+call_args_nonempty := expr
+| WILDCARD
+| element_type name_token
+| WILDCARD name_token
+| call_args_nonempty COMMA expr
+| call_args_nonempty COMMA WILDCARD
+| call_args_nonempty COMMA element_type name_token
+| call_args_nonempty COMMA WILDCARD name_token   ;
+primary := name_token
+| macro_call
+| lambda_expr
+| qualified_ref
+| NUMBER
+| ULIT
+| HEXLIT
+| BINLIT
+| FLIT
+| string_literal
+| interpolated_string
+| TYPECHECK LPAREN element_type COMMA expr RPAREN
+| CHRLIT
+| TRUE
+| FALSE
+| loop_expr
+| z_block_value
+| z_if_value
+| z_match_value
+| TYPE_TAG LPAREN element_type RPAREN
+| RAW_SIZE LPAREN element_type RPAREN
+| RAW_ALIGN LPAREN element_type RPAREN
+| collection_literal
+| LPAREN tuple_items RPAREN
+| LPAREN expr RPAREN              ;
+z_if_value := if_stmt   ;
+z_match_value := match_stmt %prec SEMI   ;
+z_loop_value := loop_stmt   ;
+z_loop_else_value := loop_else   ;
+z_block_value := LBRACE nonempty_stmt_list RBRACE   ;
+interpolated_string := FSTRING LPAREN call_args RPAREN   ;
+name_token := VARIABLE   | COPY
+| MACRO_EXPR   | MACRO_IDENT
+| MACRO_BLOCK   | MACRO_STMT   | MACRO_PATTERN   ;
+lambda_capture := %empty
+| CONST
+| MUT
+| COPY
+| MOVE   ;
+lambda_keyword := FN   ;
+generic_closure_parameter := name_token
+| name_token COLON element_type
+| name_token ASSIGN element_type
+| name_token COLON element_type ASSIGN element_type   ;
+generic_closure_parameters := generic_closure_parameter
+| generic_closure_parameters COMMA generic_closure_parameter   ;
+generic_closure_head := FN LT generic_closure_parameters GT   ;
+lambda_expr := generic_closure_head lambda_capture LPAREN lambda_params RPAREN lambda_body
+| generic_closure_head lambda_capture ARROW fn_result_type LPAREN lambda_params RPAREN lambda_body
+| generic_closure_head lambda_capture_groups lambda_capture LPAREN lambda_params RPAREN lambda_body
+| generic_closure_head lambda_capture_groups lambda_capture ARROW fn_result_type LPAREN lambda_params RPAREN lambda_body
+| generic_closure_head lambda_capture_mixed lambda_capture LPAREN lambda_params RPAREN lambda_body
+| lambda_keyword lambda_capture LPAREN lambda_params RPAREN lambda_body
+| lambda_keyword lambda_capture LPAREN lambda_params RPAREN ARROW fn_result_type lambda_body
+| lambda_keyword lambda_capture_groups lambda_capture LPAREN lambda_params RPAREN lambda_body
+| lambda_keyword lambda_capture_groups lambda_capture LPAREN lambda_params RPAREN ARROW fn_result_type lambda_body
+| lambda_keyword lambda_capture_mixed lambda_capture LPAREN lambda_params RPAREN lambda_body
+| lambda_keyword lambda_capture_mixed lambda_capture LPAREN lambda_params RPAREN ARROW fn_result_type lambda_body
+;
+lambda_capture_mixed := LBRACKET lambda_capture_entries RBRACKET   ;
+lambda_capture_entries := lambda_capture_entry
+| lambda_capture_entries COMMA lambda_capture_entry   ;
+lambda_capture_entry := CONST name_token
+| MUT name_token
+| COPY name_token
+| MOVE name_token   ;
+lambda_capture_groups := lambda_capture_group
+| lambda_capture_groups lambda_capture_group   ;
+lambda_capture_group := CONST LBRACKET lambda_capture_names RBRACKET
+| MUT LBRACKET lambda_capture_names RBRACKET
+| COPY LBRACKET lambda_capture_names RBRACKET
+| MOVE LBRACKET lambda_capture_names RBRACKET   ;
+lambda_capture_names := %empty
+| lambda_capture_names_nonempty   ;
+lambda_capture_names_nonempty := name_token
+| lambda_capture_names_nonempty COMMA name_token   ;
+lambda_params := %empty
+| lambda_params_nonempty   ;
+lambda_params_nonempty := lambda_param
+| lambda_params_nonempty COMMA lambda_param   ;
+lambda_param := param
+| name_token   ;
+lambda_body := block
+| LBRACE expr RBRACE   ;
+string_literal := STRING
+| string_literal STRING   ;
+collection_literal := LBRACE RBRACE
+| LBRACE expression_items RBRACE
+| LBRACE expression_items COMMA RBRACE
+| LBRACE map_literal_items RBRACE
+| LBRACE map_literal_items COMMA RBRACE
+| LBRACKET RBRACKET
+| LBRACKET expression_items RBRACKET
+| LBRACKET expression_items COMMA RBRACKET   ;
+expression_items := expr
+| expression_items COMMA expr   ;
+map_literal_items := expr COLON expr
+| map_literal_items COMMA expr COLON expr
+;
+qualified_ref := name_token SCOPE name_token
+| container_type SCOPE name_token
+| name_token SCOPE YIELD
+| YIELD SCOPE name_token
+| YIELD SCOPE YIELD
+| name_token SCOPE NEW
+| YIELD SCOPE NEW
+| qualified_ref SCOPE name_token
+| qualified_ref SCOPE YIELD
+;
+macro_definition := MACRO_REPLACE name_token macro_generics macro_parameters MACRO_BODY macro_template MACRO_REPLACE_END
+| MACRO_DEFINE name_token macro_generics macro_parameters ARROW LBRACE macro_template RBRACE
+| MACRO_DEFINE name_token macro_generics macro_parameters ARROW name_token LBRACE macro_template RBRACE
+| MACRO_DEFINE name_token macro_generics macro_parameters ARROW MACRO_ITEM LBRACE top_list RBRACE
+| MACRO_DEFINE name_token macro_generics macro_parameters ARROW MACRO_MEMBER LBRACE macro_member_list RBRACE
+| MACRO_REPLACE name_token macro_generics macro_parameters ARROW name_token MACRO_BODY macro_template MACRO_REPLACE_END
+| MACRO_REPLACE name_token macro_generics macro_parameters ARROW MACRO_ITEM MACRO_BODY top_list MACRO_REPLACE_END
+| MACRO_REPLACE name_token macro_generics macro_parameters ARROW MACRO_MEMBER MACRO_BODY macro_member_list MACRO_REPLACE_END
+;
+macro_member_list := %empty
+| macro_member_list macro_loop_action
+| macro_member_list MACRO_WHILE LPAREN expr RPAREN LBRACE macro_member_template RBRACE
+| macro_member_list MACRO_LOOP LBRACE macro_member_template RBRACE
+| macro_member_list MACRO_FOR LPAREN name_token IN name_token RPAREN LBRACE macro_member_template RBRACE
+| macro_member_list MACRO_FOR LPAREN name_token IN macro_metadata_source RPAREN LBRACE macro_member_template RBRACE
+| macro_member_list MACRO_FOR LPAREN LPAREN macro_zip_names RPAREN IN LPAREN macro_zip_names RPAREN RPAREN LBRACE macro_member_template RBRACE
+| macro_member_list macro_let
+| macro_member_list member
+| macro_member_list MACRO_IMPLEMENT type SEMI
+| macro_member_list TYPE_KW name_token SEMI
+| macro_member_list FN VARIABLE LPAREN param_list RPAREN fn_result block
+| macro_member_list FN DROP LPAREN param_list RPAREN fn_result block
+| macro_member_list FN COPY LPAREN param_list RPAREN fn_result block
+| macro_member_list FN COPY LPAREN param_list RPAREN fn_result SEMI
+| macro_member_list STATIC FN VARIABLE LPAREN param_list RPAREN fn_result block
+| macro_member_list FN VARIABLE LPAREN param_list RPAREN fn_result SEMI
+| macro_member_list STATIC FN VARIABLE LPAREN param_list RPAREN fn_result SEMI
+| macro_member_list MACRO_IF LPAREN expr RPAREN LBRACE macro_member_template RBRACE macro_member_brace_else
+;
+top_macro_loop := MACRO_WHILE LPAREN expr RPAREN LBRACE top_list RBRACE
+| MACRO_LOOP LBRACE top_list RBRACE
+| MACRO_FOR LPAREN name_token IN name_token RPAREN LBRACE top_list RBRACE
+| MACRO_FOR LPAREN name_token IN macro_metadata_source RPAREN LBRACE top_list RBRACE
+| MACRO_FOR LPAREN LPAREN macro_zip_names RPAREN IN LPAREN macro_zip_names RPAREN RPAREN LBRACE top_list RBRACE
+;
+top_macro_if := MACRO_IF LPAREN expr RPAREN LBRACE top_list RBRACE top_macro_brace_else
+;
+top_macro_brace_else := %empty
+| MACRO_ELSE LBRACE top_list RBRACE
+| macro_elif LPAREN expr RPAREN LBRACE top_list RBRACE top_macro_brace_else
+;
+member_macro_if := MACRO_IF LPAREN expr RPAREN LBRACE member_list RBRACE member_macro_brace_else
+;
+member_macro_brace_else := %empty
+| MACRO_ELSE LBRACE member_list RBRACE
+| macro_elif LPAREN expr RPAREN LBRACE member_list RBRACE member_macro_brace_else
+;
+trait_macro_if := MACRO_IF LPAREN expr RPAREN LBRACE trait_member_list RBRACE trait_macro_brace_else
+;
+trait_macro_brace_else := %empty
+| MACRO_ELSE LBRACE trait_member_list RBRACE
+| macro_elif LPAREN expr RPAREN LBRACE trait_member_list RBRACE trait_macro_brace_else
+;
+macro_member_template := macro_member_list   ;
+macro_member_brace_else := %empty
+| MACRO_ELSE LBRACE macro_member_template RBRACE
+| macro_elif LPAREN expr RPAREN LBRACE macro_member_template RBRACE macro_member_brace_else
+;
+macro_generics := %empty
+| LT macro_generic_items GT   ;
+macro_generic_items := macro_generic
+| macro_generic_items COMMA macro_generic   ;
+macro_generic := name_token
+| name_token COLON name_token   ;
+macro_parameters := %empty
+| macro_parameter_groups   ;
+macro_parameter_groups := macro_parameter_group
+| macro_parameter_groups macro_parameter_group   ;
+macro_parameter_group := LPAREN macro_parameter_names RPAREN
+| LBRACKET macro_parameter_names RBRACKET
+| LBRACE macro_parameter_names RBRACE   ;
+macro_parameter_names := %empty
+| macro_parameter_items   ;
+macro_parameter_items := macro_parameter
+| macro_parameter_items COMMA macro_parameter   ;
+macro_parameter := macro_parameter_binding
+| macro_parameter_binding COLON macro_parameter_category   ;
+macro_parameter_category := name_token   | TYPE_KW   ;
+macro_parameter_binding := name_token
+| AMP name_token
+| MUT AMP name_token
+| ELLIPSIS name_token
+| DOUBLE_DOT name_token   ;
+macro_template := macro_template_parts
+| macro_template_parts expr   ;
+macro_template_parts := %empty
+| macro_template_parts stmt
+| macro_template_parts macro_control   ;
+macro_let := MACRO_LET name_token ASSIGN expr MACRO_BODY
+| MACRO_LET name_token ASSIGN expr SEMI
+| MACRO_LET LT type GT name_token ASSIGN expr MACRO_BODY
+| MACRO_LET LT type GT name_token ASSIGN expr SEMI
+;
+macro_loop_action := MACRO_BREAK SEMI
+| MACRO_CONTINUE SEMI
+| MACRO_SET name_token ASSIGN expr SEMI   ;
+macro_control := macro_let
+| macro_loop_action
+| MACRO_WHILE LPAREN expr RPAREN LBRACE macro_template RBRACE
+| MACRO_LOOP LBRACE macro_template RBRACE
+| MACRO_FOR LPAREN name_token IN name_token RPAREN LBRACE macro_template RBRACE
+| MACRO_FOR LPAREN name_token IN macro_metadata_source RPAREN LBRACE macro_template RBRACE
+| MACRO_FOR LPAREN LPAREN macro_zip_names RPAREN IN LPAREN macro_zip_names RPAREN RPAREN LBRACE macro_template RBRACE
+| MACRO_MATCH LPAREN name_token RPAREN LBRACE macro_match_branch_list RBRACE
+| MACRO_REGEX LPAREN name_token MACRO_IS STRING RPAREN LBRACE macro_template RBRACE macro_brace_regex_else
+| MACRO_IF LPAREN expr RPAREN LBRACE macro_template RBRACE macro_brace_else
+;
+macro_match_branch_list := macro_match_branch
+| macro_match_branch_list macro_match_branch   ;
+macro_match_branch := macro_category FATARROW LBRACE macro_template RBRACE
+| WILDCARD FATARROW LBRACE macro_template RBRACE
+;
+macro_metadata_source := macro_call
+| name_token DOT macro_metadata_member
+| macro_metadata_source DOT macro_metadata_member
+| macro_metadata_source LBRACKET expr RBRACKET
+| LPAREN macro_metadata_source RPAREN   ;
+macro_metadata_member := name_token   | TYPE_KW   ;
+macro_zip_names := name_token
+| macro_zip_names COMMA name_token   ;
+macro_category := MACRO_EXPR   | MACRO_IDENT
+| TYPE_KW   | MACRO_BLOCK   | MACRO_STMT   | MACRO_PATTERN   ;
+macro_elif := MACRO_ELIF   | MACRO_ELSE_IF   ;
+macro_brace_else := %empty
+| MACRO_ELSE LBRACE macro_template RBRACE
+| macro_elif LPAREN expr RPAREN LBRACE macro_template RBRACE macro_brace_else
+;
+macro_brace_regex_else := %empty
+| MACRO_ELSE LBRACE macro_template RBRACE   ;
+macro_call := MACRO_NAME %prec FN
+| MACRO_NAME macro_call_groups %prec FN
+| MACRO_NAME LT macro_type_arguments GT %prec FN
+| MACRO_NAME LT macro_type_arguments GT macro_call_groups %prec FN   ;
+macro_call_groups := macro_call_group
+| macro_call_groups macro_call_group   ;
+macro_call_group := LPAREN macro_call_arguments RPAREN
+| LBRACKET macro_call_arguments RBRACKET
+| LBRACE macro_call_arguments RBRACE   ;
+macro_call_arguments := %empty
+| macro_argument_items   ;
+macro_argument_items := macro_argument
+| macro_argument_items COMMA macro_argument   ;
+macro_argument := expr
+| MACRO_FRAGMENT   ;
+macro_type_arguments := macro_type_argument
+| macro_type_arguments COMMA macro_type_argument   ;
+macro_type_argument := element_type
+| MACRO_FRAGMENT   ;

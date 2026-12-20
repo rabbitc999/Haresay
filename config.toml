@@ -1,0 +1,73 @@
+# Haresay 实验配置——唯一真相。
+# 优先级（低->高）：内置默认值 < AI_REPLY_* 环境变量 < 本文件 < 命令行参数。
+# 提示词路径相对本文件所在目录解析。`haresay config` 打印有效配置（api_key 掩码）。
+
+[api]
+# OpenAI 兼容端点（可写到 /v1；结尾的 /chat/completions 会被自动去掉）。
+base_url = "https://api.deepseek.com"
+# 留空则使用 AI_REPLY_API_KEY 环境变量（最后兜底 ../ai-companion/cli/config.toml）。
+api_key = ""
+model = "deepseek-flash"
+temperature = 0.0
+# 最大输出 token（thinking=true 时推理 token 计入其中）。0 = 不发送该限制。
+# DeepSeek deepseek-flash / deepseek-v4-pro 上限 384K = 393216；超过会被夹紧。
+max_tokens = 393216
+# 输入 context 预算（估算 token）。0 = 不裁剪。DeepSeek 上下文上限 1M = 1048576。
+context_window = 1048576
+# thinking/reasoning 模式：true 发送 {"thinking":{"type":"enabled"}}。
+thinking = true
+# 单次 API 请求超时，秒。
+timeout_secs = 180
+
+[generation]
+# 首次生成后的自动纠错次数；每个用例总机会 = 1 + max_retries。
+max_retries = 4
+# 编译 + 运行单个产物的墙上时间限制，秒。
+timeout_secs = 15
+
+[tests]
+# rust/python 后端：回复必须包含一个 ```tests JSON 块。
+# direct 后端忽略此项（直接比对 stdout）。
+required = true
+min_tests = 2
+max_tests = 8
+# 内嵌自测：程序须支持 --self-test（rust/python 后端）。
+embedded = true
+
+[target]
+# 目标后端：rust | python | direct
+#   rust    AI 输出 Rust 代码，rustc 编译运行验证（默认）
+#   python  AI 输出 Python 代码，python 运行验证
+#   direct  AI 直接输出该 Lepus 程序运行结果（stdout），按期望输出比对
+backend = "rust"
+# single = 单文件；project = 多文件工程模式（rust/python 后端）。
+mode = "single"
+# 工具链路径（可给绝对路径；也可用 --python / --rustc 覆盖）。
+python = "python"
+rustc = "rustc"
+rust_edition = "2021"
+# project 模式至少需要的源文件数（含入口）。
+min_project_files = 2
+# 真实 Lepus 编译器路径（统一工具链入口，形如 `lepus run <file>`）。
+# direct 后端：不调用 AI，直接运行它并输出结果（用于测试/取 ground truth）。
+# rust/python 后端：运行它，把 stdout 作为参考段发给 AI。留空则跳过参考段（direct 会报错）。
+lepus = ""
+
+[prompts]
+rust_single = "prompts/lepus_to_rust.en.md"
+rust_project = "prompts/lepus_to_rust_project.en.md"
+python_single = "prompts/lepus_to_python.en.md"
+python_project = "prompts/lepus_to_python_project.en.md"
+direct = "prompts/lepus_direct.en.md"
+# 注入运行时事实（时间/OS/工具链/stdout 编码）+ 必须 UTF-8、不许降级语言的硬指令
+# Windows 上 Python 默认按 GBK 输出中文，harness 按 UTF-8 解码会乱码；开启后模型会被明确告知。
+runtime_context = true
+
+[modules]
+# 模块拼接：core 摘要放稳定区（system prompt 前缀，命中缓存），
+# import 的其他模块源码 + 可见符号放不稳定区（用户消息）。
+enabled = true
+# std::core API 摘要 md（手写固化，像 Rust std 文档一样人工维护；稳定区只读此文件）
+core_api = "prompts/core_api.md"
+# `import X;` 的搜索路径（相对本文件）；模块名 a::b → a/b.lep 或 a/b/mod.lep
+paths = []

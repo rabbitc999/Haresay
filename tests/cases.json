@@ -1,0 +1,44 @@
+[
+  {
+    "id": "sum_1_100",
+    "source": "fn main() {\n    int64 n = 0;\n    int64 i = 1;\n    while (i <= 100) { n = n + i; i = i + 1; }\n    println(format(\"{}\", n));\n}\n",
+    "stdin": "",
+    "expected_stdout": "5050"
+  },
+  {
+    "id": "fib_20",
+    "source": "fn fib(int64 n) -> int64 {\n    if (n <= 2) { return 1; }\n    int64 a = 1;\n    int64 b = 1;\n    int64 i = 3;\n    while (i <= n) { int64 t = a + b; a = b; b = t; i = i + 1; }\n    return b;\n}\nfn main() { println(format(\"{}\", fib(20))); }\n",
+    "stdin": "",
+    "expected_stdout": "6765"
+  },
+  {
+    "id": "gcd_84_36",
+    "source": "fn gcd(int64 a, int64 b) -> int64 {\n    while (b != 0) { int64 t = a % b; a = b; b = t; }\n    return a;\n}\nfn main() { println(format(\"{}\", gcd(84, 36))); }\n",
+    "stdin": "",
+    "expected_stdout": "12"
+  },
+  {
+    "id": "fizzbuzz_1_15",
+    "source": "fn main() {\n    int64 i = 1;\n    while (i <= 15) {\n        if (i % 15 == 0) { println(\"FizzBuzz\"); }\n        else if (i % 3 == 0) { println(\"Fizz\"); }\n        else if (i % 5 == 0) { println(\"Buzz\"); }\n        else { println(format(\"{}\", i)); }\n        i = i + 1;\n    }\n}\n",
+    "stdin": "",
+    "expected_stdout": "1\n2\nFizz\n4\nBuzz\nFizz\n7\n8\nFizz\nBuzz\n11\nFizz\n13\n14\nFizzBuzz"
+  },
+  {
+    "id": "sum_two_stdin",
+    "source": "fn main() {\n    String line = input();\n    List<String> parts = line.split(\" \");\n    int64 a = (int64)parts[0];\n    int64 b = (int64)parts[1];\n    println(format(\"{}\", a + b));\n}\n",
+    "stdin": "3 4\n",
+    "expected_stdout": "7"
+  },
+  {
+    "id": "array_sum",
+    "source": "fn main() {\n    int64 a[10];\n    int64 i = 0;\n    while (i < 10) { a[i] = i * i; i = i + 1; }\n    int64 total = 0;\n    i = 0;\n    while (i < 10) { total = total + a[i]; i = i + 1; }\n    println(format(\"{}\", total));\n}\n",
+    "stdin": "",
+    "expected_stdout": "285"
+  },
+  {
+    "id": "macro_double",
+    "source": "$replace DOUBLE(x) ((x) + (x))\nfn main() { println(format(\"{}\", $DOUBLE(21))); }\n",
+    "stdin": "",
+    "expected_stdout": "42"
+  }
+]

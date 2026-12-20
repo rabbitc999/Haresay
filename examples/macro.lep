@@ -1,0 +1,6 @@
+// 最简宏：$replace 定义 + $NAME(...) 调用，前端只切词，展开交给 AI
+$replace DOUBLE(x) ((x) + (x))
+
+fn main() {
+    println(format("{}", $DOUBLE(21)));
+}

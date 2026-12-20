@@ -1,0 +1,11 @@
+[package]
+name = "lepus-parser"
+version = "0.1.0"
+edition = "2021"
+description = "HareParse-generated strict IELR(1) parser for Lepus syntax checking (no semantic actions)"
+
+[dependencies]
+
+# 生成文件头部注释里的示例代码不是可运行的 doctest
+[lib]
+doctest = false

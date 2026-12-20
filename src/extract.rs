@@ -1,0 +1,362 @@
+//! 从 AI 回复中提取产物。
+//!
+//! - rust/python 后端：fenced 代码块 + 一个 ```tests JSON 块（与原 harness 一致）。
+//!   single 模式一个代码块写到入口路径；project 模式每个块带相对路径标签。
+//! - direct 后端：AI 直接给出结果，支持从纯文本或 ```text / ```output / ``` 块中提取 stdout；
+//!   不要求 tests 块。
+
+use crate::config::{Backend, Mode};
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CodeFile {
+    pub path: String,
+    pub code: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct TestSpec {
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub stdin: String,
+    pub expected_stdout: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct ExtractedProgram {
+    pub files: Vec<CodeFile>,
+    pub tests: Vec<TestSpec>,
+    pub has_tests_block: bool,
+}
+
+/// direct 后端的结果：AI 给出的 stdout 文本。
+#[derive(Debug, Clone)]
+pub struct DirectOutput {
+    pub stdout: String,
+}
+
+#[derive(Debug, Clone)]
+struct RawBlock {
+    info_first: String,
+    lang: Option<Backend>,
+    path: Option<String>,
+    body: String,
+}
+
+fn block_lang(token: &str) -> Option<Backend> {
+    let t = token.to_ascii_lowercase();
+    if t.contains("rust") || t == "rs" {
+        Some(Backend::Rust)
+    } else if t.contains("python") || t == "py" || t == "py3" {
+        Some(Backend::Python)
+    } else {
+        None
+    }
+}
+
+fn default_entry(backend: Backend) -> &'static str {
+    match backend {
+        Backend::Rust => "src/main.rs",
+        Backend::Python => "main.py",
+        Backend::Direct => "",
+    }
+}
+
+fn is_tests_tag(token: &str) -> bool {
+    matches!(
+        token.to_ascii_lowercase().as_str(),
+        "tests" | "test" | "testcases" | "test-cases" | "tests-json" | "tests_json"
+    )
+}
+
+fn is_non_code_tag(token: &str) -> bool {
+    matches!(
+        token.to_ascii_lowercase().as_str(),
+        "json" | "text" | "txt" | "output" | "stdout" | "result" | "bash" | "sh" | "shell" |
+        "toml" | "yaml" | "md" | "markdown"
+    )
+}
+
+fn parse_blocks(raw: &str) -> Vec<RawBlock> {
+    let text = raw.replace("\r\n", "\n").replace('\r', "\n");
+    let lines: Vec<&str> = text.split('\n').collect();
+    let mut blocks = Vec::new();
+    let mut i = 0;
+    while i < lines.len() {
+        let trimmed = lines[i].trim_start();
+        if let Some(rest) = trimmed.strip_prefix("```") {
+            let info = rest.trim();
+            let mut tokens = info.split_whitespace();
+            let first = tokens.next().unwrap_or("").trim_matches(|c| c == '"' || c == '\'').to_string();
+            let lang = block_lang(&first);
+            let path = tokens
+                .map(|t| t.trim_matches(|c| c == '"' || c == '\'' || c == ','))
+                .find(|t| !t.is_empty() && (t.contains('.') || t.contains('/')) && !t.contains('='))
+                .map(|t| t.to_string());
+            let mut body = String::new();
+            let mut j = i + 1;
+            let mut closed = false;
+            while j < lines.len() {
+                if lines[j].trim_start().starts_with("```") {
+                    closed = true;
+                    break;
+                }
+                body.push_str(lines[j]);
+                body.push('\n');
+                j += 1;
+            }
+            let body = body.trim_matches('\n').to_string();
+            if !body.trim().is_empty() {
+                blocks.push(RawBlock { info_first: first, lang, path, body });
+            }
+            i = if closed { j + 1 } else { lines.len() };
+        } else {
+            i += 1;
+        }
+    }
+    blocks
+}
+
+fn safe_relative_path(path: &str) -> Result<String, String> {
+    let p = path.replace('\\', "/");
+    let p = p.trim();
+    if p.is_empty() {
+        return Err("empty file path".to_string());
+    }
+    if p.starts_with('/') || p.contains(':') {
+        return Err(format!("file path `{p}` must be relative (no drive letter, no leading `/`)"));
+    }
+    let parts: Vec<&str> = p.split('/').filter(|s| !s.is_empty() && *s != ".").collect();
+    if parts.is_empty() || parts.iter().any(|s| *s == "..") {
+        return Err(format!("file path `{p}` must stay inside the project (no `..`)"));
+    }
+    if parts.iter().any(|s| {
+        s.contains('*') || s.contains('?') || s.contains('"') || s.contains('<') || s.contains('>') || s.contains('|')
+    }) {
+        return Err(format!("file path `{p}` contains characters that are not allowed"));
+    }
+    Ok(parts.join("/"))
+}
+
+fn parse_tests_block(body: &str, min_tests: usize, max_tests: usize) -> Result<Vec<TestSpec>, (String, String)> {
+    let mut tests: Vec<TestSpec> = serde_json::from_str(body).map_err(|e| {
+        (
+            "tests_error".to_string(),
+            format!("the ```tests block is not a valid JSON array of test objects: {e}"),
+        )
+    })?;
+    if tests.len() < min_tests {
+        return Err((
+            "tests_error".to_string(),
+            format!("the ```tests block has {} test(s); at least {} are required", tests.len(), min_tests),
+        ));
+    }
+    if tests.len() > max_tests {
+        return Err((
+            "tests_error".to_string(),
+            format!("the ```tests block has {} test(s); at most {} are allowed", tests.len(), max_tests),
+        ));
+    }
+    for (i, t) in tests.iter_mut().enumerate() {
+        if t.name.trim().is_empty() {
+            t.name = format!("test {}", i + 1);
+        }
+    }
+    Ok(tests)
+}
+
+/// 提取 rust/python 代码块 + tests。
+pub fn extract_program(
+    raw: &str,
+    backend: Backend,
+    mode: Mode,
+    min_project_files: usize,
+    tests_required: bool,
+    min_tests: usize,
+    max_tests: usize,
+) -> Result<ExtractedProgram, (String, String)> {
+    let blocks = parse_blocks(raw);
+
+    let test_blocks: Vec<&RawBlock> = blocks.iter().filter(|b| is_tests_tag(&b.info_first)).collect();
+    let (tests, has_tests_block) = if test_blocks.is_empty() {
+        if tests_required {
+            return Err((
+                "tests_error".to_string(),
+                format!(
+                    "the reply has no ```tests block; a JSON array of at least {min_tests} test cases \
+                     ({{\"name\", \"stdin\", \"expected_stdout\"}}) is required"
+                ),
+            ));
+        }
+        (Vec::new(), false)
+    } else if test_blocks.len() > 1 {
+        return Err((
+            "tests_error".to_string(),
+            format!("found {} ```tests blocks; exactly one JSON array is expected", test_blocks.len()),
+        ));
+    } else {
+        (parse_tests_block(&test_blocks[0].body, min_tests, max_tests)?, true)
+    };
+
+    let candidates: Vec<&RawBlock> = blocks
+        .iter()
+        .filter(|b| !is_tests_tag(&b.info_first) && !is_non_code_tag(&b.info_first))
+        .filter(|b| b.lang.is_none() || b.lang == Some(backend))
+        .collect();
+
+    if candidates.is_empty() {
+        return Err((
+            "no_code".to_string(),
+            format!("the reply contained no source code block for the requested backend ({})", backend.name()),
+        ));
+    }
+
+    let files: Vec<CodeFile> = match mode {
+        Mode::Single => {
+            let chosen = candidates
+                .iter()
+                .find(|b| b.lang == Some(backend))
+                .copied()
+                .unwrap_or(candidates[0]);
+            vec![CodeFile { path: default_entry(backend).to_string(), code: chosen.body.clone() }]
+        }
+        Mode::Project => {
+            let entry = default_entry(backend);
+            let mut out: Vec<CodeFile> = Vec::new();
+            for b in &candidates {
+                let raw_path = match &b.path {
+                    Some(p) => p.clone(),
+                    None => {
+                        return Err((
+                            "structure_error".to_string(),
+                            format!(
+                                "project mode needs every block tagged with its relative file path, e.g. ```{} {} — one block had no path",
+                                backend.name(), entry
+                            ),
+                        ));
+                    }
+                };
+                let path = safe_relative_path(&raw_path).map_err(|e| ("structure_error".to_string(), e))?;
+                if let Some(existing) = out.iter_mut().find(|f| f.path == path) {
+                    existing.code = b.body.clone();
+                } else {
+                    out.push(CodeFile { path, code: b.body.clone() });
+                }
+            }
+            let min = min_project_files.max(1);
+            if out.len() < min {
+                return Err((
+                    "structure_error".to_string(),
+                    format!(
+                        "project mode needs at least {min} source files, but the reply contained {} ({})",
+                        out.len(),
+                        out.iter().map(|f| f.path.as_str()).collect::<Vec<_>>().join(", ")
+                    ),
+                ));
+            }
+            if !out.iter().any(|f| f.path == entry) {
+                return Err((
+                    "structure_error".to_string(),
+                    format!(
+                        "project mode needs the entry file `{entry}` (with its own ```{} {entry} block); files given: {}",
+                        backend.name(),
+                        out.iter().map(|f| f.path.as_str()).collect::<Vec<_>>().join(", ")
+                    ),
+                ));
+            }
+            out
+        }
+    };
+
+    Ok(ExtractedProgram { files, tests, has_tests_block })
+}
+
+/// 提取 direct 后端的 stdout：优先取 ```text/```output/```stdout/``` 块，否则取整段文本。
+pub fn extract_direct(raw: &str) -> Result<DirectOutput, (String, String)> {
+    let text = raw.replace("\r\n", "\n").replace('\r', "\n");
+    let lines: Vec<&str> = text.split('\n').collect();
+    let mut i = 0;
+    while i < lines.len() {
+        let trimmed = lines[i].trim_start();
+        if let Some(rest) = trimmed.strip_prefix("```") {
+            let info = rest.trim().to_ascii_lowercase();
+            let first = info.split_whitespace().next().unwrap_or("").to_string();
+            if first.is_empty() || matches!(first.as_str(), "text" | "txt" | "output" | "stdout" | "result" | "plain") {
+                let mut body = String::new();
+                let mut j = i + 1;
+                while j < lines.len() && !lines[j].trim_start().starts_with("```") {
+                    body.push_str(lines[j]);
+                    body.push('\n');
+                    j += 1;
+                }
+                let body = body.trim_end_matches('\n').to_string();
+                if !body.trim().is_empty() {
+                    return Ok(DirectOutput { stdout: body });
+                }
+            }
+            i += 1;
+        } else {
+            i += 1;
+        }
+    }
+    // 没有代码块：整段作为结果，去掉外围空行。
+    let stdout = text.trim_matches('\n').to_string();
+    if stdout.trim().is_empty() {
+        return Err(("no_result".to_string(), "the reply contained no output".to_string()));
+    }
+    Ok(DirectOutput { stdout })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const GOOD_TESTS: &str = "```tests\n[{\"name\":\"a\",\"stdin\":\"\",\"expected_stdout\":\"1\"},{\"name\":\"b\",\"stdin\":\"\",\"expected_stdout\":\"2\"}]\n```";
+
+    #[test]
+    fn single_rust_block_plus_tests() {
+        let raw = format!("```rust\nfn main() {{}}\n```\n{GOOD_TESTS}");
+        let p = extract_program(&raw, Backend::Rust, Mode::Single, 2, true, 2, 8).unwrap();
+        assert_eq!(p.files.len(), 1);
+        assert_eq!(p.files[0].path, "src/main.rs");
+        assert_eq!(p.tests.len(), 2);
+    }
+
+    #[test]
+    fn single_python_block_plus_tests() {
+        let raw = format!("```python\nprint(1)\n```\n{GOOD_TESTS}");
+        let p = extract_program(&raw, Backend::Python, Mode::Single, 2, true, 2, 8).unwrap();
+        assert_eq!(p.files[0].path, "main.py");
+    }
+
+    #[test]
+    fn wrong_backend_is_no_code() {
+        let raw = format!("```python\nprint(1)\n```\n{GOOD_TESTS}");
+        let err = extract_program(&raw, Backend::Rust, Mode::Single, 2, true, 2, 8).unwrap_err();
+        assert_eq!(err.0, "no_code");
+    }
+
+    #[test]
+    fn direct_extracts_fenced_output() {
+        let out = extract_direct("结果如下：\n```text\n5050\n```\n").unwrap();
+        assert_eq!(out.stdout, "5050");
+    }
+
+    #[test]
+    fn direct_extracts_plain_text() {
+        let out = extract_direct("5050\n").unwrap();
+        assert_eq!(out.stdout, "5050");
+    }
+
+    #[test]
+    fn project_multifile_rust_with_tests() {
+        let raw = format!(
+            "```rust src/main.rs\nmod math;\nfn main() {{}}\n```\n\
+             ```rust src/math.rs\npub fn s() {{}}\n```\n{GOOD_TESTS}"
+        );
+        let p = extract_program(&raw, Backend::Rust, Mode::Project, 2, true, 2, 8).unwrap();
+        assert_eq!(p.files.len(), 2);
+        assert_eq!(p.files[0].path, "src/main.rs");
+    }
+}

@@ -1,0 +1,55 @@
+# ============================================================
+# Haresay (Lepus-Rust) 忽略规则
+# 只忽略可再生的产物与本地私有文件；源码、提示词、配置模板均保留。
+# 注意：Git 不支持行内注释，注释必须独占一行。
+# ============================================================
+
+# --- Rust / 构建产物 ---
+# 不带前导斜杠 → 匹配任意层级（含 grammar/lepus_parser/target 这类子 crate）
+target/
+build/
+# 可执行文件（如 lepus.exe、rustc 产物）
+*.exe
+*.dll
+*.so
+*.dylib
+*.rlib
+
+# --- 运行产物 ---
+# eval / run / check / prompt / render 生成的临时目录：
+# 含源码副本、compiler_*.txt、attempt_N/、stdout/stderr、summary.json/md
+/runs/
+
+# --- Python 缓存（tests/mock_openai_server.py、翻译出的 Python 代码）---
+__pycache__/
+*.py[cod]
+*.egg-info/
+
+# --- 本地私有配置 / 密钥（绝不入库）---
+.env
+.env.*
+config.local.toml
+config.*.local.toml
+*.key
+*.pem
+
+# --- 日志与临时文件 ---
+*.log
+*.tmp
+*.temp
+*.bak
+*.orig
+*.rej
+*~
+
+# --- 编辑器 / IDE ---
+.vscode/
+.idea/
+*.swp
+*.swo
+*.code-workspace
+
+# --- 操作系统文件 ---
+.DS_Store
+Thumbs.db
+desktop.ini

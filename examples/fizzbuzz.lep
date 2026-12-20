@@ -1,0 +1,11 @@
+// 1..15 的 FizzBuzz
+fn main() {
+    int64 i = 1;
+    while (i <= 15) {
+        if (i % 15 == 0) { println("FizzBuzz"); }
+        else if (i % 3 == 0) { println("Fizz"); }
+        else if (i % 5 == 0) { println("Buzz"); }
+        else { println(format("{}", i)); }
+        i = i + 1;
+    }
+}

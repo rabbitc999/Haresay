@@ -1,0 +1,4577 @@
+module std::core;
+
+/** 查询 T 在当前 Lepus 值存储中的字节数；不访问对象，也不返回动态分配占用。
+ * uint8 与 char 使用一个字节，其余普通值槽为八字节；聚合按语言布局计算，不等于宿主 C ABI 的 sizeof。
+ * 无需 unsafe；不支持 void、直接数组或宿主别名，数组可放入具名结构体后查询。
+ */
+fn rawSize<T>() -> int64 {
+    unsafe { return __rawSize(T); }
+}
+
+/** 读取字符串存储中的一个字节；调用者已证明地址位于有效范围。 */
+unsafe fn __bootStringByte(int64 address, int64 index) -> int64 {
+    unsafe {
+        uint8 &mut value = (uint8 &mut)(address + index);
+        return (int64)*value;
+    }
+}
+/** 按 ASCII 固定规则识别空白，不依赖宿主区域设置。 */
+inline fn __bootStringSpace(int64 value) -> bool { return value == 32 || (value >= 9 && value <= 13); }
+/** 将字节位置限制到闭区间 [0,length]。 */
+inline fn __bootStringClamp(int64 index, int64 length) -> int64 {
+    if (index < 0) { return 0; }
+    if (index > length) { return length; }
+    return index;
+}
+/** 跳过相同的八字节片段，再按无符号字节比较首个差异。 */
+inline unsafe fn __bootStringCompareBytes(int64 left,int64 right,int64 length) -> int64 {
+    unsafe {
+        int64 i=0;
+        while (length-i>=8) {
+            uint64 &mut a=(uint64 &mut)(left+i);
+            uint64 &mut b=(uint64 &mut)(right+i);
+            if (*a!=*b) { break; }
+            i=i+8;
+        }
+        while (i<length) {
+            int64 a=__bootStringByte(left,i); int64 b=__bootStringByte(right,i);
+            if (a<b) { return 0-1; }
+            if (a>b) { return 1; }
+            i=i+1;
+        }
+        return 0;
+    }
+}
+/** 比较两个已验证字节范围，不创建中间字符串。 */
+inline unsafe fn __bootStringEqualRange(int64 left, int64 start, int64 right, int64 width) -> bool {
+    unsafe { return __bootStringCompareBytes(left+start,right,width)==0; }
+}
+/** 在已验证范围内寻找首个相同字节，返回相对位置；调试和步数受限路径逐字节执行。 */
+inline unsafe fn __bootStringFindByte(int64 address,int64 length,int64 byte) -> int64 {
+    unsafe {
+        int64 index=0;
+        while (index<length) {
+            if (__bootStringByte(address,index)==byte) { return index; }
+            index=index+1;
+        }
+        return 0-1;
+    }
+}
+/** 短模式直接比较候选，长模式使用 KMP 以保持线性查找。 */
+inline unsafe fn __bootStringFind(int64 text,int64 length,int64 needle,int64 width,int64 start) -> int64 {
+    unsafe {
+        if (width == 0) { return start; }
+        if (width > length-start) { return 0-1; }
+        if (width<=16) {
+            int64 first=__bootStringByte(needle,0);
+            int64 tail=__bootStringByte(needle,width-1); int64 last=length-width;
+            int64 at=start;
+            while (at<=last) {
+                if (__bootStringByte(text,at)==first) {
+                    if (width==1) { return at; }
+                    if (__bootStringByte(text,at+width-1)==tail && __bootStringEqualRange(text,at+1,needle+1,width-2)) { return at; }
+                }
+                int64 next=__bootStringFindByte(text+at+1,last-at,first);
+                if (next<0) { break; }
+                at=at+1+next;
+            }
+            return 0-1;
+        }
+        RawStorage<int64> table = RawStorage<int64>::allocate(width);
+        int64 prefix = barePointer<int64>(table.pointer(0)).address;
+        int64 stride = __rawSize(int64);
+        int64 &mut zero = (int64 &mut)prefix; *zero = 0;
+        int64 i=1; int64 matched=0;
+        while (i<width) {
+            int64 next=__bootStringByte(needle,i);
+            while (matched>0 && next!=__bootStringByte(needle,matched)) {
+                int64 &mut previous=(int64 &mut)(prefix+(matched-1)*stride); matched=*previous;
+            }
+            if (next==__bootStringByte(needle,matched)) { matched=matched+1; }
+            int64 &mut entry=(int64 &mut)(prefix+i*stride); *entry=matched; i=i+1;
+        }
+        i=start; matched=0;
+        while (i<length) {
+            int64 next=__bootStringByte(text,i);
+            while (matched>0 && next!=__bootStringByte(needle,matched)) {
+                int64 &mut previous=(int64 &mut)(prefix+(matched-1)*stride); matched=*previous;
+            }
+            if (next==__bootStringByte(needle,matched)) { matched=matched+1; }
+            if (matched==width) { return i-width+1; }
+            i=i+1;
+        }
+        return 0-1;
+    }
+}
+/** 严格解码一个 UTF-8 码点，返回下一字节位置。 */
+inline unsafe fn __bootStringNext(int64 text,int64 length,int64 at) -> int64 {
+    unsafe {
+        int64 first=__bootStringByte(text,at); at=at+1;
+        if (first<128) { return at; }
+        int64 remaining=0; int64 code=0; int64 minimum=0;
+        if (first>=194 && first<=223) { remaining=1; code=first&31; minimum=128; }
+        else { if (first>=224 && first<=239) { remaining=2; code=first&15; minimum=2048; }
+        else { if (first>=240 && first<=244) { remaining=3; code=first&7; minimum=65536; }
+        else { if (!(false)) { panic("String：非法 UTF-8 起始字节"); } } } }
+        if (!(remaining<=length-at)) { panic("String：不完整的 UTF-8 字符"); }
+        while (remaining>0) {
+            int64 next=__bootStringByte(text,at); at=at+1;
+            if (!((next&192)==128)) { panic("String：非法 UTF-8 延续字节"); }
+            code=code*64+(next&63); remaining=remaining-1;
+        }
+        if (!(code>=minimum && code<=1114111 && (code<55296 || code>57343))) { panic("String：非法 Unicode 码点"); }
+        return at;
+    }
+}
+/** 字符串查询在语言内执行；仅裸地址读取使用不安全内存原语。 */
+inline unsafe fn __stringQuery(int64 text,int64 needle,int64 operation,int64 from) -> int64 {
+    unsafe {
+        int64 length=__bootStringLength(text); int64 width=__bootStringLength(needle);
+        int64 address=0; int64 pattern=0;
+        unsafe { address=__stringStorageData(text); pattern=__stringStorageData(needle); }
+        int64 start=__bootStringClamp(from,length);
+        unsafe {
+            if (operation==0 || operation==2) {
+                if (operation==2) { start=0; }
+                int64 found=__bootStringFind(address,length,pattern,width,start);
+                if (operation==2) { if (found>=0) { return 1; } return 0; }
+                return found;
+            }
+            if (operation==1) {
+                if (from<0) { start=length; }
+                if (width>length) { return 0-1; }
+                if (start>length-width) { start=length-width; }
+                while (start>=0) {
+                    if (__bootStringEqualRange(address,start,pattern,width)) { return start; }
+                    start=start-1;
+                }
+                return 0-1;
+            }
+            if (operation==3 || operation==4) {
+                if (width>length) { return 0; }
+                start=0; if (operation==4) { start=length-width; }
+                if (__bootStringEqualRange(address,start,pattern,width)) { return 1; } return 0;
+            }
+            if (operation==5) {
+                if (width==0) { return length+1; }
+                int64 count=0;
+                while (start<=length-width) {
+                    int64 found=__bootStringFind(address,length,pattern,width,start);
+                    if (found<0) { break; } count=count+1; start=found+width;
+                }
+                return count;
+            }
+            if (operation==6) {
+                int64 common=length;if(width<common){common=width;}
+                int64 order=__bootStringCompareBytes(address,pattern,common);if(order!=0){return order;}
+                if (length<width) { return 0-1; } if (length>width) { return 1; } return 0;
+            }
+            if (operation>=7 && operation<=11) {
+                if (length==0 && operation>=8 && operation<=10) { return 0; }
+                int64 i=0;
+                while (i<length) {
+                    int64 value=__bootStringByte(address,i);
+                    bool digit=value>=48 && value<=57;
+                    bool alpha=(value>=65 && value<=90) || (value>=97 && value<=122);
+                    if (operation==7 && !__bootStringSpace(value)) { return 0; }
+                    if (operation==8 && !digit) { return 0; }
+                    if (operation==9 && !alpha) { return 0; }
+                    if (operation==10 && !digit && !alpha) { return 0; }
+                    if (operation==11 && value>=128) { return 0; } i=i+1;
+                }
+                return 1;
+            }
+            if (operation==12) {
+                if (!(from>=0 && from<length)) { panic("String：字节下标越界"); }
+                return __bootStringByte(address,from);
+            }
+            if (operation==13) {
+                int64 at=0; int64 count=0;
+                while (at<length) { at=__bootStringNext(address,length,at); count=count+1; }
+                return count;
+            }
+        }
+        if (!(false)) { panic("String：查询操作编号无效"); } return 0;
+    }
+}
+
+/** 编译器私有存储原语，分别直接降低为分配、清理及地址接管。 */
+unsafe fn __stringAllocate(int64 bytes) -> int64 ;
+unsafe fn __stringStorageLength(int64 address) -> int64 ;
+unsafe fn __stringStorageData(int64 address) -> int64 ;
+unsafe fn __stringStorageCapacity(int64 address) -> int64 ;
+unsafe fn __stringStorageKind(int64 address) -> int64 ;
+unsafe fn __bufferMaxBytes() -> int64 ;
+/** 标准库原语失败保留原始错误文本；沿用同步回调传播和运行期退出路径。 */
+fn __runtimeFail(String message) ;
+unsafe fn __stringRelease(int64 address) -> int64 ;
+unsafe fn __stringAdopt(int64 address) -> String ;
+/** 读取字符串存储的长度元数据，字面量由存储边界识别。 */
+inline unsafe fn __bootStringLength(int64 address) -> int64 {
+    unsafe {
+        return __stringStorageLength(address);
+    }
+}
+/** 直接消费 byteAt 的 Value，不物化 Option；越界沿用 unwrap 的 None 诊断。 */
+inline unsafe fn __bootStringByteAtUnwrap(int64 address,int64 index) -> uint8 {
+    unsafe {
+        if(index<0 || index>=__bootStringLength(address)){
+            panic("called Option.unwrap() on None");
+        }
+        return (uint8)__bootStringByte(__stringStorageData(address),index);
+    }
+}
+/** 读取自举构造的容量描述符中的数据地址，不经过宿主分派。 */
+unsafe fn __bootStringOwnedData(int64 address) -> int64 {
+    unsafe {
+        int64 &mut data=(int64 &mut)(address+24);return *data;
+    }
+}
+/** 构造稳定容量描述符；十六字节以内的初始缓冲区与描述符共块。 */
+unsafe fn __bootStringBuffer(int64 length) -> int64 {
+    unsafe {
+        if(length<0){panic("String：结果过长");}
+        int64 maximum=__bufferMaxBytes();if(maximum<49){panic("String：分配上限不足");}maximum=maximum-1;
+        int64 requested=length;if(requested==0){requested=1;}
+        int64 capacity=__bootBufferCapacity(0,requested,0,16,maximum);
+        int64 bytes=32;if(capacity<=16){bytes=49;}
+        int64 result=__stringAllocate(bytes);int64 data=result+32;
+        if(capacity>16){data=__stringAllocate(capacity+1);}
+        int64 &mut marker=(int64 &mut)result;*marker=0-1;
+        int64 &mut size=(int64 &mut)(result+8);*size=length;
+        int64 &mut cap=(int64 &mut)(result+16);*cap=capacity;
+        int64 &mut buffer=(int64 &mut)(result+24);*buffer=data;
+        uint8 &mut zero=(uint8 &mut)(data+length);*zero=0u;
+        return result;
+    }
+}
+/** 将裸地址直接交给 LLVM 字节复制原语，不构造临时指针包装。 */
+inline unsafe fn __bootStringCopyBytes(int64 destination,int64 source,int64 length) {
+    unsafe {
+        if (length>0) { memcpy(destination,source,length); }
+    }
+}
+/** 构造独立空字符串。 */
+unsafe fn __bootStringNew() -> int64 { unsafe { return __bootStringBuffer(0); } }
+/** 复制有效字节，返回独立拥有值。 */
+inline unsafe fn __bootStringCopy(int64 source) -> int64 {
+    unsafe {
+        int64 length=__bootStringLength(source); int64 result=__bootStringBuffer(length);
+        __bootStringCopyBytes(__bootStringOwnedData(result),__stringStorageData(source),length); return result;
+    }
+}
+/** 归还拥有的字符串存储。 */
+unsafe fn __bootStringDrop(int64 address) -> int64 {
+    unsafe {
+        if(__stringStorageKind(address)!=0){
+            int64 data=__bootStringOwnedData(address);
+            if(data!=address+32){__stringRelease(data);}
+        }
+        return __stringRelease(address);
+    }
+}
+/** 为原值预留容量，只在扩容时回收旧的外置块，不复制拥有者。 */
+inline unsafe fn __bootStringReserve(int64 address,int64 requested) {
+    unsafe {
+        if(requested<0){panic("String：容量不能为负数");}
+        if(__stringStorageKind(address)==0){panic("String：修改需要拥有型缓冲区");}
+        int64 &mut cap=(int64 &mut)(address+16);int64 capacity=*cap;
+        if(requested<=capacity){return;}
+        int64 &mut size=(int64 &mut)(address+8);int64 length=*size;
+        int64 maximum=__bufferMaxBytes()-1;
+        int64 grown=__bootBufferCapacity(length,requested-length,capacity,16,maximum);
+        int64 data=__stringAllocate(grown+1);int64 old=__bootStringOwnedData(address);
+        __bootStringCopyBytes(data,old,length);uint8 &mut zero=(uint8 &mut)(data+length);*zero=0u;
+        if(old!=address+32){__stringRelease(old);}
+        int64 &mut pointer=(int64 &mut)(address+24);*pointer=data;*cap=grown;
+    }
+}
+/** 原地追加字节，先扩容再重新取得源地址，允许向自身追加。 */
+inline unsafe fn __bootStringAppend(int64 address,int64 source) {
+    unsafe {
+        int64 length=__bootStringLength(address);int64 need=__bootStringLength(source);
+        int64 required=__bootStringAddLength(length,need);
+        __bootStringReserve(address,required);
+        int64 data=__bootStringOwnedData(address);
+        __bootStringCopyBytes(data+length,__stringStorageData(source),need);
+        uint8 &mut zero=(uint8 &mut)(data+required);*zero=0u;
+        int64 &mut size=(int64 &mut)(address+8);*size=required;
+    }
+}
+/** 缩短逻辑字节长度并保留当前缓冲区，不进行 UTF-8 重编码。 */
+inline unsafe fn __bootStringTruncate(int64 address,int64 length) {
+    unsafe {
+        if(length<0){panic("String：截短长度不能为负数");}
+        if(__stringStorageKind(address)==0){panic("String：修改需要拥有型缓冲区");}
+        int64 &mut size=(int64 &mut)(address+8);if(length>=*size){return;}
+        uint8 &mut zero=(uint8 &mut)(__bootStringOwnedData(address)+length);*zero=0u;*size=length;
+    }
+}
+/** 切片操作的负一终点表示余下全部，其余负下标拒绝。 */
+inline unsafe fn __bootStringSlice(int64 source,int64 begin,int64 end) -> int64 {
+    unsafe {
+        int64 length=__bootStringLength(source);
+        if (end==0-1) { end=length; }
+        if (!(begin>=0 && end>=0)) { panic("切片端点不能为负数（String 的切片按字节算）"); }
+        begin=__bootStringClamp(begin,length); end=__bootStringClamp(end,length);
+        if (end<begin) { end=begin; }
+        return __bootStringSliceBytes(__stringStorageData(source),begin,end);
+    }
+}
+/** 复制已限制范围内的内容字节，返回带长度头的字符串值。 */
+inline unsafe fn __bootStringSliceBytes(int64 source,int64 begin,int64 end) -> int64 {
+    unsafe {
+        int64 result=__bootStringBuffer(end-begin); __bootStringCopyBytes(__bootStringOwnedData(result),source+begin,end-begin); return result;
+    }
+}
+/** 无临时文本的字节字典序比较。 */
+inline unsafe fn __bootStringCompare(int64 left,int64 right) -> int64 {
+    unsafe {
+        int64 a=__bootStringLength(left); int64 b=__bootStringLength(right);
+        int64 common=a;if(b<common){common=b;}
+        int64 order=__bootStringCompareBytes(__stringStorageData(left),__stringStorageData(right),common);
+        if(order!=0){return order;}
+        if (a<b) { return 0-1; } if (a>b) { return 1; } return 0;
+    }
+}
+/** 为字符串运算符提供首个匹配的字节位置。 */
+inline unsafe fn __bootStringPosition(int64 text,int64 needle) -> int64 {
+    unsafe {
+        return __bootStringFind(__stringStorageData(text),__bootStringLength(text),__stringStorageData(needle),__bootStringLength(needle),0);
+    }
+}
+/** 普通下标保留严格范围与 UTF-8 起点检查。 */
+inline unsafe fn __bootStringAt(int64 source,int64 index) -> int64 {
+    unsafe {
+        int64 length=__bootStringLength(source);
+        if (!(index>=0 && index<length)) { panic("字符串下标越界"); }
+        int64 value=__bootStringByte(__stringStorageData(source),index);
+        if ((value&192)==128) { panic("字符串下标落在多字节字符中间（String 按字节算）"); }
+        return value;
+    }
+}
+/** 写入一个原始字节，保持现有可变字符串的字节语义。 */
+inline unsafe fn __bootStringSet(int64 source,int64 index,int64 value) -> int64 {
+    unsafe {
+        int64 length=__bootStringLength(source);
+        if (!(index>=0 && index<length)) { panic("字符串下标越界"); }
+        uint8 &mut target=(uint8 &mut)(__stringStorageData(source)+index);
+        *target=(uint8)(value&255); return 0;
+    }
+}
+/** 字节引用保留现有下标范围；不额外限制为 UTF-8 码点起点。 */
+inline unsafe fn __bootStringReference(int64 source,int64 index) -> int64 {
+    unsafe {
+        int64 length=__bootStringLength(source);
+        if (!(index>=0 && index<length)) { panic("字符串下标越界"); }
+        return __stringStorageData(source)+index;
+    }
+}
+/** 按十进制生成有符号整数，避免最小负数取负溢出。 */
+unsafe fn __bootStringFromInt(int64 value) -> int64 {
+    unsafe {
+        bool negative=value<0; uint64 magnitude=(uint64)value;
+        if (negative) { magnitude=(uint64)(0-(value+1))+1u; }
+        uint64 rest=magnitude; int64 length=1;
+        while (rest>=10u) { length=length+1; rest=rest/10u; }
+        if (negative) { length=length+1; }
+        int64 result=__bootStringBuffer(length); int64 at=length;
+        while (at>0) {
+            at=at-1;
+            uint8 &mut digit=(uint8 &mut)(__bootStringOwnedData(result)+at);
+            *digit=(uint8)(48u+magnitude%10u); magnitude=magnitude/10u;
+            if (magnitude==0u) { break; }
+        }
+        if (negative) { uint8 &mut sign=(uint8 &mut)__bootStringOwnedData(result); *sign=45u; }
+        return result;
+    }
+}
+
+/** 检查拼接长度后相加，避免溢出先于分配。 */
+inline fn __bootStringAddLength(int64 left,int64 right) -> int64 { if (!(left>=0 && right>=0 && right<=9223372036854775806-left)) { panic("String：连接结果过长"); } return left+right; }
+/** 在一个结果缓冲区中组合三个字节片段。 */
+inline unsafe fn __bootStringCompose(int64 a,int64 an,int64 b,int64 bn,int64 c,int64 cn) -> int64 {
+    unsafe {
+        if (!(an>=0 && bn>=0 && cn>=0 && an<=9223372036854775806-bn)) { panic("String：结果过长"); }
+        int64 total=an+bn; if (!(cn<=9223372036854775806-total)) { panic("String：结果过长"); }
+        int64 result=__bootStringBuffer(total+cn);
+        __bootStringCopyBytes(__bootStringOwnedData(result),a,an); __bootStringCopyBytes(__bootStringOwnedData(result)+an,b,bn); __bootStringCopyBytes(__bootStringOwnedData(result)+total,c,cn);
+        return result;
+    }
+}
+/** 变换直接写入独立结果区，不经宿主字符串算法。 */
+inline unsafe fn __stringTransform(int64 text,int64 first,int64 second,int64 operation,int64 offset,int64 count) -> String {
+    unsafe {
+        int64 n=__bootStringLength(text); int64 firstLength=__bootStringLength(first); int64 sn=__bootStringLength(second);
+        int64 a=0; int64 b=0; int64 c=0;
+        unsafe { a=__stringStorageData(text); b=__stringStorageData(first); c=__stringStorageData(second); }
+        unsafe {
+            if (operation==0 || operation==15 || operation==16) {
+                int64 begin=__bootStringClamp(offset,n); int64 width=n-begin;
+                if (count>=0) { width=__bootStringClamp(count,width); }
+                if (operation==16) { width=__bootStringClamp(count,n); begin=n-width; }
+                if (operation==15) { return __stringAdopt(__bootStringCompose(a,begin,0,0,a+begin+width,n-begin-width)); }
+                return __stringAdopt(__bootStringSliceBytes(a,begin,begin+width));
+            }
+            if (operation>=1 && operation<=3) {
+                int64 begin=0; int64 end=n;
+                if (operation!=3) { while (begin<end && __bootStringSpace(__bootStringByte(a,begin))) { begin=begin+1; } }
+                if (operation!=2) { while (end>begin && __bootStringSpace(__bootStringByte(a,end-1))) { end=end-1; } }
+                return __stringAdopt(__bootStringSliceBytes(a,begin,end));
+            }
+            if (operation==4 || operation==5) {
+                int64 result=__bootStringSliceBytes(a,0,n); int64 i=0;
+                while (i<n) {
+                    int64 value=__bootStringByte(a,i);
+                    if (operation==4 && value>=65 && value<=90) { value=value+32; }
+                    if (operation==5 && value>=97 && value<=122) { value=value-32; }
+                    uint8 &mut target=(uint8 &mut)(__bootStringOwnedData(result)+i); *target=(uint8)value; i=i+1;
+                }
+                return __stringAdopt(result);
+            }
+            if (operation==6 || operation==7) {
+                if (firstLength==0) { return __stringAdopt(__bootStringCopy(text)); }
+                List<int64> positions; int64 start=0;
+                while (start<=n-firstLength) {
+                    int64 found=__bootStringFind(a,n,b,firstLength,start); if (found<0) { break; }
+                    positions.push(found); start=found+firstLength; if (operation==6) { break; }
+                }
+                int64 total=n; int64 extra=sn-firstLength;
+                if (extra>0) { if (!(positions.len()<=(9223372036854775806-n)/extra)) { panic("String：替换结果过长"); } }
+                total=total+positions.len()*extra;
+                int64 result=__bootStringBuffer(total); int64 written=0; int64 at=0; int64 i=0;
+                while (i<positions.len()) {
+                    int64 found=positions[i]; __bootStringCopyBytes(__bootStringOwnedData(result)+written,a+at,found-at); written=written+found-at;
+                    __bootStringCopyBytes(__bootStringOwnedData(result)+written,c,sn); written=written+sn; at=found+firstLength; i=i+1;
+                }
+                __bootStringCopyBytes(__bootStringOwnedData(result)+written,a+at,n-at); return __stringAdopt(result);
+            }
+            if (operation==8) {
+                if (!(count>=0)) { panic("String：重复次数不能为负"); }
+                if (n==0 || count==0) { return ""; }
+                if (!(count<=9223372036854775806/n)) { panic("String：重复结果过长"); }
+                int64 total=n*count; int64 result=__bootStringBuffer(total); __bootStringCopyBytes(__bootStringOwnedData(result),a,n);
+                int64 written=n;
+                while (written<total) {
+                    int64 width=written; if (width>total-written) { width=total-written; }
+                    __bootStringCopyBytes(__bootStringOwnedData(result)+written,__bootStringOwnedData(result),width); written=written+width;
+                }
+                return __stringAdopt(result);
+            }
+            if (operation==9 || operation==17) {
+                List<int64> points; points.push(0); int64 at=0;
+                while (at<n) { at=__bootStringNext(a,n,at); points.push(at); }
+                if (operation==17) {
+                    int64 begin=__bootStringClamp(offset,points.len()-1); int64 width=points.len()-1-begin;
+                    if (count>=0) { width=__bootStringClamp(count,width); }
+                    return __stringAdopt(__bootStringSliceBytes(a,points[begin],points[begin+width]));
+                }
+                int64 result=__bootStringBuffer(n); int64 written=0; int64 i=points.len()-1;
+                while (i>0) {
+                    int64 width=points[i]-points[i-1]; __bootStringCopyBytes(__bootStringOwnedData(result)+written,a+points[i-1],width);
+                    written=written+width; i=i-1;
+                }
+                return __stringAdopt(result);
+            }
+            if (operation==10 || operation==11) {
+                if (!(offset>=0)) { panic("String：填充长度不能为负"); }
+                if (offset<=n || firstLength==0) { return __stringAdopt(__bootStringCopy(text)); }
+                int64 result=__bootStringBuffer(offset); int64 needed=offset-n; int64 base=0;
+                if (operation==10) { __bootStringCopyBytes(__bootStringOwnedData(result)+needed,a,n); }
+                else { __bootStringCopyBytes(__bootStringOwnedData(result),a,n); base=n; }
+                int64 written=0;
+                while (written<needed) {
+                    int64 width=firstLength; if (width>needed-written) { width=needed-written; }
+                    __bootStringCopyBytes(__bootStringOwnedData(result)+base+written,b,width); written=written+width;
+                }
+                return __stringAdopt(result);
+            }
+            if (operation==12 || operation==13) {
+                int64 start=0; if (operation==13) { start=n-firstLength; }
+                if (firstLength>n || !__bootStringEqualRange(a,start,b,firstLength)) { return __stringAdopt(__bootStringCopy(text)); }
+                if (operation==12) { return __stringAdopt(__bootStringSliceBytes(a,firstLength,n)); }
+                return __stringAdopt(__bootStringSliceBytes(a,0,n-firstLength));
+            }
+            if (operation==14) {
+                int64 start=__bootStringClamp(offset,n);
+                return __stringAdopt(__bootStringCompose(a,start,b,firstLength,a+start,n-start));
+            }
+        }
+        if (!(false)) { panic("String：转换操作编号无效"); } return "";
+    }
+}
+/** 在语言内执行精确分隔、ASCII 空白、行及严格 UTF-8 字符分割。 */
+inline unsafe fn __stringSplit(int64 text,int64 separator,int64 operation,bool keepEmpty) -> List<String> {
+    unsafe {
+        List<String> result; int64 n=__bootStringLength(text); int64 width=__bootStringLength(separator);
+        int64 a=0; int64 b=0; int64 at=0; int64 begin=0;
+        unsafe { a=__stringStorageData(text); b=__stringStorageData(separator); }
+        unsafe {
+            if (operation==3 || (operation==0 && width==0)) {
+                while (at<n) {
+                    int64 next=__bootStringNext(a,n,at); result.push(__stringAdopt(__bootStringSliceBytes(a,at,next))); at=next;
+                }
+                return result;
+            }
+            while (at<n) {
+                int64 step=0;
+                if (operation==0 && width<=n-at && __bootStringEqualRange(a,at,b,width)) { step=width; }
+                if (operation==1 && __bootStringSpace(__bootStringByte(a,at))) { step=1; }
+                if (operation==2) {
+                    int64 value=__bootStringByte(a,at);
+                    if (value==13 || value==10) {
+                        step=1; if (value==13 && at+1<n && __bootStringByte(a,at+1)==10) { step=2; }
+                    }
+                }
+                if (step==0) { at=at+1; continue; }
+                if (at>begin || (operation!=1 && keepEmpty)) { result.push(__stringAdopt(__bootStringSliceBytes(a,begin,at))); }
+                at=at+step; begin=at;
+            }
+            if (begin<n || (operation!=1 && keepEmpty)) { result.push(__stringAdopt(__bootStringSliceBytes(a,begin,n))); }
+        }
+        return result;
+    }
+}
+/** 预计算所有片段长度，一次分配并直接写入最终存储。 */
+inline unsafe fn __stringJoinParts(int64 separator,List<String> &const items) -> String {
+    unsafe {
+        int64 count=items.len(); int64 width=__bootStringLength(separator); int64 total=0; int64 i=0;
+        List<int64> lengths;
+        while (i<count) {
+            String item=items[i]; int64 length=item.length();
+            if (!(length<=9223372036854775806-total)) { panic("String：连接结果过长"); } total=total+length;
+            if (i>0) { if (!(width<=9223372036854775806-total)) { panic("String：连接结果过长"); } total=total+width; }
+            lengths.push(length); i=i+1;
+        }
+        unsafe {
+            int64 result=__bootStringBuffer(total); int64 at=0; i=0;
+            while (i<count) {
+                if (i>0) { __bootStringCopyBytes(__bootStringOwnedData(result)+at,__stringStorageData(separator),width); at=at+width; }
+                String item=items[i];
+                __bootStringCopyBytes(__bootStringOwnedData(result)+at,__stringStorageData(item.opcode),lengths[i]); at=at+lengths[i]; i=i+1;
+            }
+            return __stringAdopt(result);
+        }
+    }
+}
+
+
+
+opcode String {
+    new = std::core::__bootStringNew;
+    drop = std::core::__bootStringDrop;
+    copy = std::core::__bootStringCopy; }; impl String {
+    /** @brief 返回 UTF-8 文本的字节长度。
+     * @return 不包括终止零字节的长度。 */
+    fn length() -> int64 { return len(self); }
+    /** 返回 UTF-8 字节数，与 length 一致。 */
+    fn size() -> int64 { return self.length(); }
+
+    /** 返回字节数，不包含终止零字节。 */
+    fn byteLength() -> int64 { return self.length(); }
+
+    /** 当前可复用的字节容量，不包含终止零字节。 */
+    fn capacity() -> int64 { unsafe { return __stringStorageCapacity(self.opcode); } }
+
+    /** 分配器允许的最大缓冲区容量，其他存活内存仍可能使申请失败。 */
+    fn maxCapacity() -> int64 { unsafe { return __bufferMaxBytes()-1; } }
+
+    /** 预留至少 bytes 字节；不足时几何增长，已有内容保持不变。 */
+    fn reserve(int64 bytes) { unsafe { __bootStringReserve(self.opcode,bytes); } }
+
+    /** 原地追加文本字节，保留容量并允许向自身追加。 */
+    fn append(String text) { unsafe { __bootStringAppend(self.opcode,text.opcode); } }
+
+    /** 清空有效字节，保留容量供后续追加复用。 */
+    fn clear() { unsafe { __bootStringTruncate(self.opcode,0); } }
+
+    /** 按字节截短，超出现有长度时保持原值；保留容量，不进行 UTF-8 重编码。 */
+    fn truncate(int64 bytes) { unsafe { __bootStringTruncate(self.opcode,bytes); } }
+
+    /** 是否为空字符串。 */
+    fn isEmpty() -> bool { return self.length() == 0; }
+
+    /** 是否仅含 ASCII 空白；空字符串也返回 true。 */
+    fn isBlank() -> bool { unsafe { return __stringQuery(self.opcode,0, 7, 0) != 0;  } }
+
+    /** 是否为非空 ASCII 十进制数字串。 */
+    fn isDigit() -> bool { unsafe { return __stringQuery(self.opcode,0, 8, 0) != 0;  } }
+
+    /** 是否为非空 ASCII 字母串。 */
+    fn isAlpha() -> bool { unsafe { return __stringQuery(self.opcode,0, 9, 0) != 0;  } }
+
+    /** 是否为非空 ASCII 字母数字串。 */
+    fn isAlnum() -> bool { unsafe { return __stringQuery(self.opcode,0, 10, 0) != 0;  } }
+
+    /** 所有字节是否均小于 128；空串返回 true。 */
+    fn isAscii() -> bool { unsafe { return __stringQuery(self.opcode,0, 11, 0) != 0;  } }
+
+    /** 严格解码 UTF-8 后的 Unicode 码点数，非字素簇数。 */
+    fn charLength() -> int64 { unsafe { return __stringQuery(self.opcode,0, 13, 0);  } }
+
+    /** 从 start 字节起搜索，未找到返回 -1；负起点按零处理。 */
+    fn indexOf(String text, int64 start = 0) -> int64 { unsafe { return __stringQuery(self.opcode,text.opcode, 0, start);  } }
+
+    /** 从 start 字节向前搜索，负起点表示从末尾开始。 */
+    fn lastIndexOf(String text, int64 start = 0 - 1) -> int64 { unsafe { return __stringQuery(self.opcode,text.opcode, 1, start);  } }
+
+    /** 是否包含指定字节序列；空搜索串总是匹配。 */
+    fn contains(String text) -> bool { unsafe { return __stringQuery(self.opcode,text.opcode, 2, 0) != 0;  } }
+
+    /** 是否以指定文本开头；空前缀总是匹配。 */
+    fn startsWith(String text) -> bool { unsafe { return __stringQuery(self.opcode,text.opcode, 3, 0) != 0;  } }
+
+    /** 是否以指定文本结尾；空后缀总是匹配。 */
+    fn endsWith(String text) -> bool { unsafe { return __stringQuery(self.opcode,text.opcode, 4, 0) != 0;  } }
+
+    /** 统计不重叠匹配数；空搜索串返回字节数加一。 */
+    fn count(String text) -> int64 { unsafe { return __stringQuery(self.opcode,text.opcode, 5, 0);  } }
+
+    /** 按字节字典序比较，返回 -1、0 或 1。 */
+    fn compare(String text) -> int64 { unsafe { return __stringQuery(self.opcode,text.opcode, 6, 0);  } }
+
+    /** 读取字节，越界返回 None。 */
+    fn byteAt(int64 index) -> Option<uint8> { unsafe { if (index < 0 || index >= self.length()) { return Option<uint8>::None; } return Option<uint8>::Value((uint8)__stringQuery(self.opcode,0, 12, index));  } }
+
+    /** 按字节起点及长度截取，越界截断，负起点按零，负长度表示至末尾。 */
+    fn substring(int64 start, int64 count = 0 - 1) -> String { unsafe { return __stringTransform(self.opcode,0,0, 0, start, count);  } }
+
+    /** 按半开字节范围截取；结束不大于起点时返回空串。 */
+    fn slice(int64 start, int64 end) -> String { if (start < 0) { start = 0; } if (end > self.length()) { end = self.length(); } if (end <= start) { return ""; } return self.substring(start, end - start); }
+
+    /** 取前 count 字节，负数按零。 */
+    fn left(int64 count) -> String { unsafe { if (count < 0) { return ""; } return __stringTransform(self.opcode,0,0, 0, 0, count);  } }
+
+    /** 取后 count 字节，负数按零，超出长度取全部。 */
+    fn right(int64 count) -> String { unsafe { return __stringTransform(self.opcode,0,0, 16, 0, count);  } }
+
+    /** 去除两端 ASCII 空白，保留内部文本。 */
+    fn trim() -> String { unsafe { return __stringTransform(self.opcode,0,0, 1, 0, 0);  } }
+
+    /** 去除起始 ASCII 空白。 */
+    fn trimStart() -> String { unsafe { return __stringTransform(self.opcode,0,0, 2, 0, 0);  } }
+
+    /** 去除末尾 ASCII 空白。 */
+    fn trimEnd() -> String { unsafe { return __stringTransform(self.opcode,0,0, 3, 0, 0);  } }
+
+    /** 将 ASCII 大写字母转小写，其他字节保持原样。 */
+    fn toLower() -> String { unsafe { return __stringTransform(self.opcode,0,0, 4, 0, 0);  } }
+
+    /** 将 ASCII 小写字母转大写，其他字节保持原样。 */
+    fn toUpper() -> String { unsafe { return __stringTransform(self.opcode,0,0, 5, 0, 0);  } }
+
+    /** 替换第一个精确匹配；空搜索串保持原值。 */
+    fn replaceFirst(String before, String after) -> String { unsafe { return __stringTransform(self.opcode,before.opcode,after.opcode, 6, 0, 0);  } }
+
+    /** 替换全部不重叠精确匹配；空搜索串保持原值。 */
+    fn replaceAll(String before, String after) -> String { unsafe { return __stringTransform(self.opcode,before.opcode,after.opcode, 7, 0, 0);  } }
+
+    /** 替换全部不重叠匹配，与 replaceAll 一致。 */
+    fn replace(String before, String after) -> String { return self.replaceAll(before, after); }
+
+    /** 重复 count 次，零次返回空串，负数报错。 */
+    fn repeat(int64 count) -> String { unsafe { return __stringTransform(self.opcode,0,0, 8, 0, count);  } }
+
+    /** 按 Unicode 码点反转，保持每个 UTF-8 编码完整。 */
+    fn reverse() -> String { unsafe { return __stringTransform(self.opcode,0,0, 9, 0, 0);  } }
+
+    /** 按字节目标长度向左循环填充；空填充串保持原值。 */
+    fn padStart(int64 length, String fill = " ") -> String { unsafe { return __stringTransform(self.opcode,fill.opcode,0, 10, length, 0);  } }
+
+    /** 按字节目标长度向右循环填充；空填充串保持原值。 */
+    fn padEnd(int64 length, String fill = " ") -> String { unsafe { return __stringTransform(self.opcode,fill.opcode,0, 11, length, 0);  } }
+
+    /** 仅去除匹配的起始前缀一次。 */
+    fn removePrefix(String prefix) -> String { unsafe { return __stringTransform(self.opcode,prefix.opcode,0, 12, 0, 0);  } }
+
+    /** 仅去除匹配的末尾后缀一次。 */
+    fn removeSuffix(String suffix) -> String { unsafe { return __stringTransform(self.opcode,suffix.opcode,0, 13, 0, 0);  } }
+
+    /** 在截断到有效范围的字节位置插入文本，返回新值。 */
+    fn insert(int64 index, String text) -> String { unsafe { return __stringTransform(self.opcode,text.opcode,0, 14, index, 0);  } }
+
+    /** 移除指定字节段；负长度表示删除余下全部。 */
+    fn remove(int64 start, int64 count = 0 - 1) -> String { unsafe { return __stringTransform(self.opcode,0,0, 15, start, count);  } }
+
+    /** 按 Unicode 码点截取，严格验证 UTF-8，不按字素簇处理。 */
+    fn utf8Substring(int64 start, int64 count = 0 - 1) -> String { unsafe { return __stringTransform(self.opcode,0,0, 17, start, count);  } }
+
+    /** 读取一个完整 Unicode 码点，越界返回 None。 */
+    fn charAt(int64 index) -> Option<String> { if (index < 0 || index >= self.charLength()) { return Option<String>::None; } return Option<String>::Value(self.utf8Substring(index, 1)); }
+
+    /** 按精确分隔文本分割，默认保留空项；空分隔符按 UTF-8 码点分割。 */
+    fn split(String separator, bool keepEmpty = true) -> List<String> { unsafe { return __stringSplit(self.opcode,separator.opcode, 0, keepEmpty);  } }
+
+    /** 按连续 ASCII 空白分词并忽略空项。 */
+    fn splitWhitespace() -> List<String> { unsafe { return __stringSplit(self.opcode,0, 1, false);  } }
+
+    /** 按 LF、CRLF 或 CR 分行，默认保留空行和末尾空项。 */
+    fn lines(bool keepEmpty = true) -> List<String> { unsafe { return __stringSplit(self.opcode,0, 2, keepEmpty);  } }
+
+    /** 严格按 UTF-8 Unicode 码点拆分，空串产生空列表。 */
+    fn unicodeChars() -> List<String> { unsafe { return __stringSplit(self.opcode,0, 3, false);  } }
+
+    /** 导出独立字节列表，修改列表不影响原字符串。 */
+    fn bytes() -> List<uint8> { unsafe { return __stringBytes(self.opcode);  } }
+
+    /** 以当前字符串为分隔符连接值列表，空列表返回空串。 */
+    fn join(List<String> items) -> String { unsafe { return __stringJoinParts(self.opcode, &items);  } }
+
+    /** 返回两段文本的连接，不修改当前值。 */
+    fn concat(String text) -> String { return self + text; }
+
+    /** 返回在当前值前添加文本的新字符串。 */
+    fn prepend(String text) -> String { return text + self; }
+
+};
+/** 开发时的结构化显示协议；输出格式不保证跨版本稳定。 */
+trait Debug {
+    /** 返回供开发时检查的结构化文本；不作为持久化格式。 */
+    fn debug() -> String ;
+};
+
+/** 标准库错误的统一接口；诊断文本保留具体失败原因。 */
+trait Error {
+    /** 返回可直接显示给用户的错误说明。 */
+    fn toString() -> String ;
+};
+
+/** 只有文本诊断时使用的标准错误对象，消息按值独立拥有。 */
+struct MessageError {
+    /** 原始诊断文本，不丢弃模块提供的细节。 */
+    String message; } impl Error for MessageError {}; impl MessageError {
+    /** 返回原始诊断文本。 */
+    fn toString() -> String { return self.message; }
+    /** 从诊断文本构造拥有独立消息的错误。 */
+    static fn from(String text) -> MessageError {
+        MessageError error;
+        error.message = text;
+        return error;
+    }
+};
+
+// LEPUS_MCU_OMIT_BEGIN
+@MoveOnly
+opcode File {
+    new = __std_file_open;
+    drop = __std_file_drop; }; impl File {
+    /**
+     * @brief 写入文本，格式参数沿用 print 的规则。
+     * @param text 待写入文本，支持由格式化调用生成。
+     * @return 成功写入的字节数，失败沿用文件写入诊断。
+     */
+    fn print(String text) -> int64 { return __fileWrite(self, text); }
+    /**
+     * @brief 写入文本并追加一个 LF 换行。
+     * @param text 待写入文本，省略时只写换行。
+     * @return 包括换行的写入字节数。
+     */
+    fn println(String text = "") -> int64 {
+        return __fileWrite(self, text + "\n");
+    }
+};
+@MoveOnly
+opcode Process {
+    new = std::process::__processRun;
+    drop = std::process::__processDrop;
+};
+// LEPUS_MCU_OMIT_END
+
+/**
+ * @brief 由宿主将已格式化文本写入标准错误流。
+ * @param text 不再解释占位符的文本。
+ * @return 成功返回零，失败报告宿主错误。
+ */
+fn __std_stderr_write(String text) -> int64 ;
+/** eprint 归一后的内部入口：文本原样写标准错误流，包装逻辑在 Lepus 侧。 */
+inline fn __std_eprint(String text) -> int64 { return __std_stderr_write(text); }
+/** eprintln 归一后的内部入口：补一个 LF 换行后写标准错误流。 */
+inline fn __std_eprintln(String text) -> int64 { return __std_stderr_write(text + "\n"); }
+
+/**
+ * @brief 按 `%.*f` 规则输出固定小数位文本的宿主原语。
+ * @param value 待格式化的浮点值。
+ * @param precision 小数位数。
+ * @return 定长十进制文本；本入口不做去尾零处理，超长结果保留前 255 字节。
+ */
+fn __std_str_fixed(float64 value, int64 precision) -> String ;
+/**
+ * @brief 把浮点值格式化成语言默认文本。
+ * @param value 待格式化的浮点值。
+ * @param precision 小数位数，负数按 3 位。
+ * @return 默认 3 位小数并去掉尾随零和孤立小数点的文本，与 println 浮点排版完全一致。
+ */
+inline fn __std_str_of_flt(float64 value, int64 precision) -> String {
+    if (precision < 0) { precision = 3; }
+    String text = __std_str_fixed(value, precision);
+    String point = ".";
+    unsafe {
+        if (precision > 0 && __bootStringPosition(text.opcode, point.opcode) >= 0) {
+            int64 end = __bootStringLength(text.opcode);
+            while (end > 0 && __bootStringAt(text.opcode, end - 1) == 48) { end = end - 1; }
+            if (end > 0 && __bootStringAt(text.opcode, end - 1) == 46) { end = end - 1; }
+            return text.substring(0, end);
+        }
+    }
+    return text;
+}
+
+// LEPUS_MCU_OMIT_BEGIN
+fn __readLine() -> String ;
+/** 查询标准输入是否已到 EOF；仅用于区分 EOF 与读到空行。 */
+fn __stdinEof() -> bool ;
+/** 组合读行原语，在 Lepus 中实现多行拼接，不额外追加 LF。 */
+inline fn __readLines(int32 N) -> String {
+    String text = "";
+    int32 index = 0;
+    while (index < N) {
+        String line = __readLine();
+        if (len(line) == 0 && __stdinEof()) { break; }
+        if (index > 0) { text = text + "\n"; }
+        text = text + line;
+        index = index + 1;
+    }
+    return text;
+}
+/** @brief 读取一行标准输入，保留空格，去掉 LF/CRLF；EOF 返回空串，空行也返回空串。
+ * @return 读取的行文本；String 不允许内嵌零字节。 */
+fn readLine() -> String { return __readLine(); }
+/** @brief 最多读取 N 行，以 LF 连接，结果不额外追加换行；EOF 提前结束。
+ * @param N 非负行数；零返回空串且不读取输入，负数触发 panic。
+ * @return 拼接后的文本，空行保留。 */
+fn readLines(int32 N) -> String { assert(N>=0,"readLines requires a nonnegative line count"); return __readLines(N); }
+/** @brief 接受默认整数实参的多行输入重载，检查后转为 int32 行数。
+ * @param N 0 至 2147483647 的行数；超界触发 panic。
+ * @return 最多 N 行，以 LF 连接，EOF 提前结束。 */
+fn readLines(int64 N) -> String { assert(N>=0 && N<=2147483647,"readLines requires a nonnegative int32 line count"); return __readLines((int32)N); }
+// LEPUS_MCU_OMIT_END
+
+/* 核心数值转换与 IEEE 754 编解码由语言内核实现。 */
+/** 向零截断为 int32；非有限数或截断后越界返回 None。 */
+fn toInt32(float64 value) -> Option<int32> {
+    int64 converted = __tryToInt32(value);
+    if (converted == 2147483648) { return Option<int32>::None; }
+    return Option<int32>::Value((int32)converted);
+}
+/** 向零截断为 int32；非有限数或截断后越界返回 None。 */
+fn toInt32(float32 value) -> Option<int32> { return toInt32((float64)value); }
+/** 向零截断为 int64，非有限数或截断后越界时报错。 */
+fn toInt64(float64 value) -> int64 { return __toInt64(value); }
+/** 向零截断为 int64，非有限数或截断后越界时报错。 */
+fn toInt64(float32 value) -> int64 { return __toInt64((float64)value); }
+
+/** 按 IEEE 754 binary32 输出 4 个字节。 */
+fn float32ToBytes(float32 value, bool bigEndian) -> List<uint8> { return __float32ToBytes(value, bigEndian); }
+/** 默认小端编码。 */
+fn float32ToBytes(float32 value) -> List<uint8> { return __float32ToBytes(value, false); }
+/** 读取列表前 4 字节，不足则返回 None。 */
+fn bytesToFloat32(List<uint8> bytes, bool bigEndian) -> Option<float32> {
+    if (bytes.len() < 4) { return Option<float32>::None; }
+    return Option<float32>::Value(__bytesToFloat32(bytes, bigEndian));
+}
+/** 默认小端列表解码。 */
+fn bytesToFloat32(List<uint8> bytes) -> Option<float32> { return bytesToFloat32(bytes, false); }
+/** 从固定数组或指针读取前 4 字节；调用者保证 count 为有效长度。 */
+fn bytesToFloat32(uint8 &const bytes, int64 count, bool bigEndian) -> Option<float32> {
+    if (count < 4) { return Option<float32>::None; }
+    return Option<float32>::Value(__arrayToFloat32(bytes, bigEndian));
+}
+/** 默认小端固定数组解码。 */
+fn bytesToFloat32(uint8 &const bytes, int64 count) -> Option<float32> { return bytesToFloat32(bytes, count, false); }
+/** 从运行时数组读取，自动获取长度。 */
+fn bytesToFloat32(uint8 bytes[], bool bigEndian) -> Option<float32> { return bytesToFloat32(bytes, len(bytes), bigEndian); }
+/** 默认小端运行时数组解码。 */
+fn bytesToFloat32(uint8 bytes[]) -> Option<float32> { return bytesToFloat32(bytes, len(bytes), false); }
+/** 写入数组前 4 项；容量不足返回 false，数组保持不变。 */
+fn float32ToBytes(float32 value, uint8 &mut bytes, int64 count, bool bigEndian) -> bool {
+    if (count < 4) { return false; }
+    return __float32ToArray(value, bytes, bigEndian);
+}
+/** 默认小端固定数组编码。 */
+fn float32ToBytes(float32 value, uint8 &mut bytes, int64 count) -> bool { return float32ToBytes(value, bytes, count, false); }
+/** 编码到运行时数组的可变引用，自动获取容量；调用时传入 &array。 */
+fn float32ToBytes(float32 value, uint8[] &mut bytes, bool bigEndian) -> bool {
+    if (len(bytes) < 4) { return false; }
+    return float32ToBytes(value, &bytes[0], len(bytes), bigEndian);
+}
+/** 默认小端运行时数组编码；调用时传入 &array。 */
+fn float32ToBytes(float32 value, uint8[] &mut bytes) -> bool { return float32ToBytes(value, bytes, false); }
+
+/** 按 IEEE 754 binary64 输出 8 个字节。 */
+fn float64ToBytes(float64 value, bool bigEndian) -> List<uint8> { return __float64ToBytes(value, bigEndian); }
+/** 默认小端编码。 */
+fn float64ToBytes(float64 value) -> List<uint8> { return __float64ToBytes(value, false); }
+/** 读取列表前 8 字节，不足则返回 None。 */
+fn bytesToFloat64(List<uint8> bytes, bool bigEndian) -> Option<float64> {
+    if (bytes.len() < 8) { return Option<float64>::None; }
+    return Option<float64>::Value(__bytesToFloat64(bytes, bigEndian));
+}
+/** 默认小端列表解码。 */
+fn bytesToFloat64(List<uint8> bytes) -> Option<float64> { return bytesToFloat64(bytes, false); }
+/** 从固定数组或指针读取前 8 字节；调用者保证 count 为有效长度。 */
+fn bytesToFloat64(uint8 &const bytes, int64 count, bool bigEndian) -> Option<float64> {
+    if (count < 8) { return Option<float64>::None; }
+    return Option<float64>::Value(__arrayToFloat64(bytes, bigEndian));
+}
+/** 默认小端固定数组解码。 */
+fn bytesToFloat64(uint8 &const bytes, int64 count) -> Option<float64> { return bytesToFloat64(bytes, count, false); }
+/** 从运行时数组读取，自动获取长度。 */
+fn bytesToFloat64(uint8 bytes[], bool bigEndian) -> Option<float64> { return bytesToFloat64(bytes, len(bytes), bigEndian); }
+/** 默认小端运行时数组解码。 */
+fn bytesToFloat64(uint8 bytes[]) -> Option<float64> { return bytesToFloat64(bytes, len(bytes), false); }
+/** 写入数组前 8 项；容量不足返回 false，数组保持不变。 */
+fn float64ToBytes(float64 value, uint8 &mut bytes, int64 count, bool bigEndian) -> bool {
+    if (count < 8) { return false; }
+    return __float64ToArray(value, bytes, bigEndian);
+}
+/** 默认小端固定数组编码。 */
+fn float64ToBytes(float64 value, uint8 &mut bytes, int64 count) -> bool { return float64ToBytes(value, bytes, count, false); }
+/** 编码到运行时数组的可变引用，自动获取容量；调用时传入 &array。 */
+fn float64ToBytes(float64 value, uint8[] &mut bytes, bool bigEndian) -> bool {
+    if (len(bytes) < 8) { return false; }
+    return float64ToBytes(value, &bytes[0], len(bytes), bigEndian);
+}
+/** 默认小端运行时数组编码；调用时传入 &array。 */
+fn float64ToBytes(float64 value, uint8[] &mut bytes) -> bool { return float64ToBytes(value, bytes, false); }
+
+/* Lepus 标准库前导模块。这里放可由 Lepus 自身表达的类型；算法由编译器签名接入运行时胶水。 */
+
+/*
+ * 中止统一使用 std::core::panic，编译器与运行时通过 `__std_panic` 执行停机。
+ * 断言使用下面的标准库函数，它们在条件失败时调用 `std::core::panic`。
+ * 带消息的重载让标准库自己的前置检查
+ * 也能给出人话（例如 range 的步长）。
+ *
+ * 带 `int64 line` 的重载给文件末尾的系统宏 `$assert(...)` 用：宏把调用点的 `$line`
+ * 传进来，失败时就地报出**源码行号**，不必每处自己写文案。
+ */
+fn assert(bool condition) {
+    if (!condition) { panic("assert(x) 的 x 为假"); }
+}
+
+fn assert(bool condition, String message) {
+    if (!condition) { panic(message); }
+}
+
+fn assert(bool condition, int64 line) {
+    if (!condition) { panic(format("断言失败：源码第 {} 行", line)); }
+}
+
+fn assert(bool condition, String message, int64 line) {
+    if (!condition) { panic(format("{}（源码第 {} 行）", message, line)); }
+}
+
+/** 成功继续求值，失败携带传播载荷退出当前函数。 */
+enum TryBranch<T, R> { Continue(T value), Break(R residual); };
+/** Result 的错误载荷，保留错误与缺失两类传播的区别。 */
+struct ErrorResidual<E> { E error; };
+/** Option 的无值传播载荷。 */
+enum NoneResidual { None; };
+/** 只读拆分传播值。 */
+trait Try<T, R> { fn branch() -> TryBranch<T, R> ; };
+/** 移动拥有值后拆分传播值。 */
+trait TryMove<T, R> { fn intoBranch() -> TryBranch<T, R> ; };
+/** 编译期静态接收协议，F 必须是实现类型自身。 */
+trait FromResidual<F, R> { static fn fromResidual(R residual) -> F ; };
+
+enum Option<T> {
+    Value(T value), None; } impl Try<T, NoneResidual> for Option<T>{} impl TryMove<T, NoneResidual> for Option<T>{} impl FromResidual<Option<T>, NoneResidual> for Option<T>{}; impl Option<T> {
+
+    fn branch() -> TryBranch<T, NoneResidual> {
+        match (self) {
+            Option<T>::Value(value) => { return TryBranch<T, NoneResidual>::Continue(value); }
+            Option<T>::None => { return TryBranch<T, NoneResidual>::Break(NoneResidual::None); }
+        }
+    }
+    fn intoBranch() -> TryBranch<T, NoneResidual> {
+        if (self.isValue()) { return TryBranch<T, NoneResidual>::Continue(self.take()); }
+        return TryBranch<T, NoneResidual>::Break(NoneResidual::None);
+    }
+    static fn fromResidual(NoneResidual residual) -> Option<T> { return Option<T>::None; }
+    fn isValue() -> bool {
+        bool result = false;
+        match (self) {
+            Option<T>::Value(value) => { result = true; }
+            Option<T>::None => { result = false; }
+        }
+        return result;
+    }
+
+    fn isNone() -> bool { return !self.isValue(); }
+
+    /** 转移整个结果并取出成功载荷；源结果随后不可使用。 */
+    fn take() -> T {
+        return {
+            match (move self) {
+                Option<T>::Value(value) => { yield value; }
+                Option<T>::None => { panic("called take() without a value"); }
+            }
+            loop { panic("called take() without a value"); }
+        };
+    }
+
+    fn unwrap() -> T {
+        T result;
+        match (self) {
+            Option<T>::Value(value) => { result = value; }
+            Option<T>::None => { panic("called Option.unwrap() on None"); }
+        }
+        return result;
+    }
+
+    fn unwrapOr(T fallback) -> T {
+        T result = fallback;
+        match (self) {
+            Option<T>::Value(value) => { result = value; }
+            Option<T>::None => { }
+        }
+        return result;
+    }
+
+    fn expect(String message) -> T {
+        T result;
+        match (self) {
+            Option<T>::Value(value) => { result = value; }
+            Option<T>::None => { panic(message); }
+        }
+        return result;
+    }
+
+    fn transform(T fn(T) mapper) -> Option<T> {
+        Option<T> result = Option<T>::None;
+        match (self) {
+            Option<T>::Value(value) => { result = Option<T>::Value(mapper(value)); }
+            Option<T>::None => { }
+        }
+        return result;
+    }
+
+    fn andThen(Option<T> fn(T) mapper) -> Option<T> {
+        Option<T> result = Option<T>::None;
+        match (self) {
+            Option<T>::Value(value) => { result = mapper(value); }
+            Option<T>::None => { }
+        }
+        return result;
+    }
+};
+
+/**
+ * @brief 读映射里键对应的值：有就给出 `Value`，没有就给出 `None`（不像下标那样报错）。
+ */
+fn __mapGetOptionImpl<K,V>(Map<K,V> &const source, K key) -> Option<V> {
+    if (source.has(key)==0) { return Option<V>::None; }
+    return Option<V>::Value(source[key]);
+}
+
+enum Result<T, E> {
+    Ok(T value), Fail(E error); } impl Try<T, ErrorResidual<E>> for Result<T, E>{} impl TryMove<T, ErrorResidual<E>> for Result<T, E>{} impl FromResidual<Result<T, E>, ErrorResidual<E>> for Result<T, E>{}; impl Result<T, E> {
+
+    fn branch() -> TryBranch<T, ErrorResidual<E>> {
+        match (self) {
+            Result<T,E>::Ok(value) => { return TryBranch<T,ErrorResidual<E>>::Continue(value); }
+            Result<T,E>::Fail(error) => {
+                ErrorResidual<E> residual;
+                residual.error = error;
+                return TryBranch<T,ErrorResidual<E>>::Break(residual);
+            }
+        }
+    }
+    fn intoBranch() -> TryBranch<T, ErrorResidual<E>> {
+        if (self.isOk()) { return TryBranch<T, ErrorResidual<E>>::Continue(self.take()); }
+        ErrorResidual<E> residual;
+        residual.error = self.takeError();
+        return TryBranch<T, ErrorResidual<E>>::Break(move residual);
+    }
+    static fn fromResidual(ErrorResidual<E> residual) -> Result<T,E> { return Result<T,E>::Fail(move residual.error); }
+    fn ok() -> Option<T> {
+        match (self) {
+            Result<T,E>::Ok(value) => { return Option<T>::Value(value); }
+            Result<T,E>::Fail(error) => { return Option<T>::None; }
+        }
+    }
+    fn isOk() -> bool {
+        bool result = false;
+        match (self) {
+            Result<T, E>::Ok(value) => { result = true; }
+            Result<T, E>::Fail(error) => { result = false; }
+        }
+        return result;
+    }
+
+    fn isErr() -> bool { return !self.isOk(); }
+
+    /** 转移整个结果并取出成功载荷；源结果随后不可使用。 */
+    fn take() -> T {
+        return {
+            match (move self) {
+                Result<T, E>::Ok(value) => { yield value; }
+                Result<T, E>::Fail(error) => { panic("called take() without a value"); }
+            }
+            loop { panic("called take() without a value"); }
+        };
+    }
+
+    fn unwrap() -> T {
+        T result;
+        match (self) {
+            Result<T, E>::Ok(value) => { result = value; }
+            Result<T, E>::Fail(error) => { panic("called Result.unwrap() on Fail"); }
+        }
+        return result;
+    }
+
+    fn unwrapOr(T fallback) -> T {
+        T result = fallback;
+        match (self) {
+            Result<T, E>::Ok(value) => { result = value; }
+            Result<T, E>::Fail(error) => { }
+        }
+        return result;
+    }
+
+    fn expect(String message) -> T {
+        T result;
+        match (self) {
+            Result<T, E>::Ok(value) => { result = value; }
+            Result<T, E>::Fail(error) => { panic(message); }
+        }
+        return result;
+    }
+
+    /** 转移整个结果并取出错误载荷；源结果随后不可使用。 */
+    fn takeError() -> E {
+        return {
+            match (move self) {
+                Result<T, E>::Ok(value) => { panic("called takeError() on Ok"); }
+                Result<T, E>::Fail(error) => { yield error; }
+            }
+            loop { panic("called takeError() on Ok"); }
+        };
+    }
+
+    fn error() -> E {
+        E result;
+        match (self) {
+            Result<T, E>::Ok(value) => { panic("called Result.error() on Ok"); }
+            Result<T, E>::Fail(error) => { result = error; }
+        }
+        return result;
+    }
+
+    fn transform(T fn(T) mapper) -> Result<T, E> {
+        Result<T, E> result;
+        match (self) {
+            Result<T, E>::Ok(value) => { result = Result<T, E>::Ok(mapper(value)); }
+            Result<T, E>::Fail(error) => { result = Result<T, E>::Fail(error); }
+        }
+        return result;
+    }
+
+    fn andThen(Result<T, E> fn(T) mapper) -> Result<T, E> {
+        Result<T, E> result;
+        match (self) {
+            Result<T, E>::Ok(value) => { result = mapper(value); }
+            Result<T, E>::Fail(error) => { result = Result<T, E>::Fail(error); }
+        }
+        return result;
+    }
+};
+
+/** @brief 将错误类型固定为 std::core::Error 的透明结果别名。 */
+type alias StdResult<T> = Result<T, Error>;
+
+/**
+ * @brief 自定义区间的有状态前进协议。
+ * @note nextValue 从接收者的游标状态产生下一项并推进状态；到达终点后返回 None。
+ */
+trait NextValue<T> {
+    /**
+     * @brief 取得下一项，由实现判断边界并维护游标状态。
+     * @param end 区间终点。
+     * @param inclusive 是否包含终点。
+     * @return 下一项，或表示遍历结束的 None。
+     */
+    fn nextValue(T end, bool inclusive) -> Option<T> ;
+};
+
+struct __ValueRange<T : NextValue<T>> {
+    T cursor;
+    T end;
+    bool inclusive; }; impl Iterator<T> for __ValueRange<T> {}; impl __ValueRange<T> {
+
+    /**
+     * @brief 委托游标对象取得下一项。
+     * @param index 外层迭代位置；游标对象自行保存前进状态。
+     * @return 游标产生的下一项或 None。
+     */
+    fn iterator(int64 index) -> Option<T> {
+        return self.cursor.nextValue(self.end, self.inclusive);
+    }
+};
+
+/**
+ * @brief 创建不包含终点的自定义类型区间。
+ * @param start 独立保存的起始游标值。
+ * @param end 交给前进协议判断的终点。
+ * @return 拥有游标状态的区间值。
+ */
+fn __customRange<T : NextValue<T>>(T start, T end) -> __ValueRange<T> {
+    __ValueRange<T> result;
+    result.cursor = start;
+    result.end = end;
+    result.inclusive = false;
+    return result;
+}
+
+/**
+ * @brief 创建包含终点的自定义类型区间。
+ * @param start 独立保存的起始游标值。
+ * @param end 交给前进协议判断的终点。
+ * @return 拥有游标状态的区间值。
+ */
+fn __customRangeEq<T : NextValue<T>>(T start, T end) -> __ValueRange<T> {
+    __ValueRange<T> result;
+    result.cursor = start;
+    result.end = end;
+    result.inclusive = true;
+    return result;
+}
+
+struct Pair<K, V> {
+    K first;
+    V second; }; impl Pair<K, V> {
+
+    /**
+     * @brief 从两个值复制构造键值对。
+     * @param first 键或第一项。
+     * @param second 值或第二项。
+     * @return 拥有独立字段值的 Pair。
+     */
+    static fn create(K first, V second) -> Pair<K, V> {
+        self.first = first;
+        self.second = second;
+    }
+
+    /**
+     * @brief 从二元组复制构造键值对。
+     * @param value 提供 first 与 second 的两个值。
+     * @return 拥有独立字段值的 Pair。
+     */
+    static fn create((K, V) value) -> Pair<K, V> {
+        self.first = value[0];
+        self.second = value[1];
+    }
+
+    /**
+     * @brief 将键值对的两个字段复制为二元组。
+     * @return 按 first、second 顺序保存独立值的二元组。
+     */
+    fn toTuple() -> (K, V) {
+        return (self.first, self.second);
+    }
+};
+
+/*
+ * 系统断言宏：`$assert(condition)` / `$assert(condition, message)` 把**调用点**的行号
+ * 喂给上面带 `int64 line` 的重载。`$line` 在宏展开的位置取值，所以拿到的是调用处那一
+ * 行；限定名 `std::core::assert` 不会被这个同名宏吃掉（`.name` / `::name` 不当宏调用）。
+ *
+ * 宏体保存完整语句；调用处也写分号，与其他语句宏保持一致。
+ * 定义放在文件末尾：它上面那几行是 `assert` 函数自己的**定义**，不能被动到。
+ */
+$macro assert(condition) -> {
+assert(condition, $line);
+}
+
+/** 检查条件；失败时报告消息和宏调用处的源码行。 */
+$macro assert(condition, message) -> {
+assert(condition, message, $line);
+}
+
+/** @brief 判断盒子是否保存精确的 T 类型，不比较公开整数编号。 */
+fn isType<T>(Any &const value) -> bool { return value.__isTypeTag(__typeTag(T)); }
+/** @brief 类型匹配时复制拥有值；不匹配或空盒子返回 None。 */
+fn tryGet<T>(Any &const value) -> Option<T> {
+    if (!isType<T>(&value)) { return Option<T>::None; }
+    T result = value.getValue();
+    return Option<T>::Value(result);
+}
+/** @brief 安全借用只读值或兼容接口，引用不得超过盒子的寿命。 */
+fn tryGetReference<T>(Any &const value) -> Option<T &const> {
+    Option<T &const> result = value.getOptional();
+    return result;
+}
+/** @brief 安全借用可写值或兼容接口，要求盒子可写。 */
+fn tryGetMut<T>(Any &mut value) -> Option<T &mut> {
+    Option<T &mut> result = value.getOptional();
+    return result;
+}
+
+/** 按原始字节生成列表，不把字节位置解释为字符边界。 */
+inline unsafe fn __stringBytes(int64 text) -> List<uint8> {
+    unsafe {
+        List<uint8> result; int64 size=__bootStringLength(text);
+        unsafe {
+            int64 address=__stringStorageData(text); int64 i=0;
+            while (i<size) { result.push((uint8)__bootStringByte(address,i)); i=i+1; }
+        }
+        return result;
+    }
+}
+/** 返回字符串的完整 UTF-8 字节副本，不执行字符边界索引。 */
+fn stringBytes(String text) -> List<uint8> { unsafe { return __stringBytes(text.opcode); } }
+
+
+
+
+
+/** 内部泛型方法标记，仅保留调用点显式给出的错误类型。 */
+trait __lepusMapErr<F> {};
+trait __lepusOkOr<E> {};
+trait __lepusOkOrElse<E> {};
+/** 裸指针 castTo<U>() 调用点的显式类型标记。 */
+trait __lepusCastTo<U> {};
+/** 显式映射失败载荷；成功分支不调用 mapper。 */
+fn __mapErrImpl<T,E,F>(Result<T,E> value, F fn(E) mapper) -> Result<T,F> {
+    match(value) {
+        Result<T,E>::Ok(item) => { return Result<T,F>::Ok(item); }
+        Result<T,E>::Fail(error) => { return Result<T,F>::Fail(mapper(error)); }
+    }
+}
+/** 将缺失转换为指定错误，error 参数按普通调用规则求值。 */
+fn __okOrImpl<T,E>(Option<T> value, E error) -> Result<T,E> {
+    match(value) {
+        Option<T>::Value(item) => { return Result<T,E>::Ok(item); }
+        Option<T>::None => { return Result<T,E>::Fail(error); }
+    }
+}
+/** 只在缺失时调用错误工厂。 */
+fn __okOrElseImpl<T,E>(Option<T> value, E fn() factory) -> Result<T,E> {
+    match(value) {
+        Option<T>::Value(item) => { return Result<T,E>::Ok(item); }
+        Option<T>::None => { return Result<T,E>::Fail(factory()); }
+    }
+}
+
+/** 原始存储操作入口；仅 unsafe 函数／块可调用。 */
+unsafe fn __rawStorage(int64 operation, uint64 handle, int64 index, int64 value, int64 alignment, int64 typeTag) -> int64 ;
+
+/** 有元素类型及分配身份的原始指针；复制指针不复制元素，也不延长存储寿命。 */
+struct RawPtr<T> {
+    /** 对应原始存储的分配身份，不延长存储寿命。 */
+    uint64 storage;
+    /** 从零开始的槽位下标；解引用时检查有效范围与初始化状态。 */
+    int64 index;
+};
+
+/** 保存逻辑地址及可追踪的分配身份，不记录元素类型或初始化状态。 */
+struct BarePtr<T>{
+    /** 运行时逻辑字节地址；不是可传给宿主 C 函数的机器地址。 */
+    int64 address;
+    /** 来源原始存储的身份，零表示没有可追踪的来源。 */
+    uint64 storage; } impl Add<BarePtr<T>, int64> for BarePtr<T>{} impl RightAdd<BarePtr<T>, int64> for BarePtr<T>{} impl Subtract<BarePtr<T>, int64> for BarePtr<T>{} impl Subtract<int64, BarePtr<T>> for BarePtr<T>{}; impl BarePtr<T> {
+
+    /** 实现 p + elements；按静态元素大小偏移，不访问内存或检测运行时类型。 */
+    fn leftAdd(int64 elements) -> BarePtr<T> {
+        BarePtr<T> result;
+        unsafe { result.address = self.address + elements * __rawSize(T); }
+        result.storage = self.storage;
+        return result;
+    }
+    /** 实现 elements + p，与 p + elements 相同。 */
+    fn rightAdd(int64 elements) -> BarePtr<T> { return self.leftAdd(elements); }
+    /** 实现 p - elements；按静态元素大小反向偏移。 */
+    fn leftSub(int64 elements) -> BarePtr<T> {
+        BarePtr<T> result;
+        unsafe { result.address = self.address - elements * __rawSize(T); }
+        result.storage = self.storage;
+        return result;
+    }
+    /** 实现 p - other，验证两者属于同一存活分配后返回完整元素距离。 */
+    fn leftSub(BarePtr<T> other) -> int64 {
+        unsafe {
+            assert(self.storage != 0u && self.storage == other.storage, "裸指针相减要求同一来源分配");
+            int64 left = __rawStorage(10, self.storage, self.address, 0, 1, 0);
+            int64 right = __rawStorage(10, other.storage, other.address, 0, 1, 0);
+            int64 bytes = left - right;
+            assert(bytes % __rawSize(T) == 0);
+            return bytes / __rawSize(T);
+        }
+    }
+};
+
+/** void 裸指针使用同一双槽表示，并且没有可访问的目标布局。 */
+struct __OpaqueBarePtr { int64 address; uint64 storage; };
+struct __ReadOnlyOpaqueBarePtr { int64 address; uint64 storage; };
+
+/** 裸指针的只读视图，使用与 BarePtr 相同的地址和来源字段。 */
+struct __ReadOnlyBarePtr<T>{
+    int64 address;
+    uint64 storage; } impl Add<__ReadOnlyBarePtr<T>, int64> for __ReadOnlyBarePtr<T>{} impl RightAdd<__ReadOnlyBarePtr<T>, int64> for __ReadOnlyBarePtr<T>{} impl Subtract<__ReadOnlyBarePtr<T>, int64> for __ReadOnlyBarePtr<T>{} impl Subtract<int64, __ReadOnlyBarePtr<T>> for __ReadOnlyBarePtr<T>{}; impl __ReadOnlyBarePtr<T> {
+
+    fn leftAdd(int64 elements) -> __ReadOnlyBarePtr<T> {
+        __ReadOnlyBarePtr<T> result;
+        result.address = self.address + elements * rawSize<T>();
+        result.storage = self.storage;
+        return result;
+    }
+    fn rightAdd(int64 elements) -> __ReadOnlyBarePtr<T> { return self.leftAdd(elements); }
+    fn leftSub(int64 elements) -> __ReadOnlyBarePtr<T> {
+        __ReadOnlyBarePtr<T> result;
+        result.address = self.address - elements * rawSize<T>();
+        result.storage = self.storage;
+        return result;
+    }
+    fn leftSub(__ReadOnlyBarePtr<T> other) -> int64 {
+        assert(self.storage != 0u && self.storage == other.storage, "裸指针相减要求同一来源分配");
+        unsafe {
+            int64 left = __rawStorage(10, self.storage, self.address, 0, 1, 0);
+            int64 right = __rawStorage(10, other.storage, other.address, 0, 1, 0);
+            int64 width = __rawSize(T);
+            assert((left - right) % width == 0);
+            return (left - right) / width;
+        }
+    }
+};
+
+/** 取得原始分配中的裸地址，允许未初始化及尾后位置，不检测元素类型。 */
+unsafe fn barePointer<T>(RawPtr<T> pointer) -> BarePtr<T> {
+    unsafe {
+        BarePtr<T> result;
+        result.address = __rawStorage(6, pointer.storage, pointer.index, 0, 0, 0);
+        result.storage = pointer.storage;
+        return result;
+    }
+}
+
+/** 将数值字节地址解释为裸指针，不验证类型、初始化状态或可解引用性。 */
+unsafe fn pointerFromAddress<T>(int64 address) -> BarePtr<T> {
+    unsafe {
+        BarePtr<T> result;
+        result.address = address;
+        return result;
+    }
+}
+
+/** BarePtr.castTo<U>() 的语言实现：地址、分配身份和有效期保持不变。
+ * 转换不检查元素类型、大小或初始化状态；解引用由调用者保证对齐及完整范围。 */
+unsafe fn __pointerCast<T,U>(BarePtr<T> pointer) -> BarePtr<U> {
+    unsafe {
+        BarePtr<U> result;
+        result.address = pointer.address;
+        result.storage = pointer.storage;
+        return result;
+    }
+}
+
+/** 将裸地址解释为可变引用；调用者负责布局、对齐、初始化和所有权正确性。 */
+unsafe fn dereference<T>(BarePtr<T> pointer) -> T &mut {
+    unsafe {
+        return (T &mut)__rawStorage(10, pointer.storage, pointer.address, __rawSize(T), __rawAlign(T), 0);
+    }
+}
+
+/** 按字节复制完整范围；不检测类型或处理资源所有权，非零范围必须有效且不重叠。
+ * @param destination 目标逻辑地址。
+ * @param source 源逻辑地址；可与目标使用不同静态元素类型。
+ * @param bytes 复制的字节数，必须非负；零长度允许空指针。
+ */
+unsafe fn memcpy<T,U>(BarePtr<T> destination, BarePtr<U> source, int64 bytes) {
+    unsafe {
+        int64 target = __rawStorage(10, destination.storage, destination.address, bytes, 0, 0);
+        int64 input = __rawStorage(10, source.storage, source.address, bytes, 0, 0);
+        __rawStorage(7, (uint64)target, input, bytes, 0, 0);
+    }
+}
+
+/** 按字节填充完整范围；不检测类型或清理旧值，调用者负责资源与初始化状态。
+ * @param destination 目标逻辑地址。
+ * @param value 重复写入的单个字节。
+ * @param bytes 填充的字节数，必须非负；零长度允许空指针。
+ */
+unsafe fn memset<T>(BarePtr<T> destination, uint8 value, int64 bytes) {
+    unsafe {
+        int64 target = __rawStorage(10, destination.storage, destination.address, bytes, 0, 0);
+        __rawStorage(8, (uint64)target, (int64)value, bytes, 0, 0);
+    }
+}
+
+/** 在原始槽位就地接管一个完整值，目标必须未初始化。 */
+unsafe fn initAt<T>(RawPtr<T> pointer, T value) {
+    unsafe {
+        int64 address = __rawStorage(1, pointer.storage, pointer.index, 0, 0, __typeTag(T));
+        T &mut target = (T &mut)address;
+        __lepus_init_raw_slot(target, move(value));
+        __rawStorage(2, pointer.storage, pointer.index, 1, 0, __typeTag(T));
+    }
+}
+
+/** 从已初始化槽位取得独立副本；需要调用方保证指针与存储寿命有效。 */
+unsafe fn readAt<T>(RawPtr<T> pointer) -> T {
+    unsafe {
+        int64 address = __rawStorage(1, pointer.storage, pointer.index, 1, 0, __typeTag(T));
+        T &mut source = (T &mut)address;
+        return *source;
+    }
+}
+
+/** 借出已初始化元素；调用方必须保证引用不超过原始存储的有效寿命。 */
+unsafe fn borrowAt<T>(RawPtr<T> pointer) -> T &mut {
+    unsafe {
+        return (T &mut)__rawStorage(13, pointer.storage, pointer.index, 1, 0, __typeTag(T));
+    }
+}
+
+/** 在一次同步回调内可写地借用槽位。回调结束时释放借用，期间禁止移出、搬移或关闭存储。
+ * @param pointer 要借用的已初始化槽位。
+ * @param use 持有元素可写引用的同步回调。
+ */
+unsafe fn withBorrowAt<T>(RawPtr<T> pointer, void fn(T &mut) use) {
+    unsafe {
+        int64 address = __rawStorage(11, pointer.storage, pointer.index, 0, 0, __typeTag(T));
+        defer unsafe { __rawStorage(12, pointer.storage, pointer.index, 0, 0, __typeTag(T)); }
+        T &mut value = (T &mut)address;
+        use(&value);
+    }
+}
+
+/** 移出已初始化槽位；成功后原槽位不再持有元素。 */
+unsafe fn takeAt<T>(RawPtr<T> pointer) -> T {
+    unsafe {
+        int64 address = __rawStorage(13, pointer.storage, pointer.index, 1, 0, __typeTag(T));
+        T &mut source = (T &mut)address;
+        T result = move(source);
+        __rawStorage(2, pointer.storage, pointer.index, 0, 0, __typeTag(T));
+        return move(result);
+    }
+}
+
+/** 清理恰好一个已初始化元素，保留原始容量。 */
+unsafe fn dropAt<T>(RawPtr<T> pointer) {
+    unsafe {
+        T discarded = takeAt(pointer);
+    }
+}
+
+/** 验证移动范围后逐元素转移所有权，目标范围必须全部未初始化且不重叠。 */
+unsafe fn relocateNonOverlapping<T>(RawPtr<T> destination, RawPtr<T> source, int64 count) {
+    unsafe {
+        assert(count >= 0);
+        if (count == 0) { return; }
+        int64 sourceCapacity = __rawStorage(4, source.storage, 0, 0, 0, __typeTag(T));
+        int64 destinationCapacity = __rawStorage(4, destination.storage, 0, 0, 0, __typeTag(T));
+        assert(source.index >= 0 && source.index <= sourceCapacity && count <= sourceCapacity - source.index);
+        assert(destination.index >= 0 && destination.index <= destinationCapacity && count <= destinationCapacity - destination.index);
+        assert(source.storage != destination.storage || destination.index >= source.index + count || source.index >= destination.index + count);
+        int64 i = 0;
+        while (i < count) {
+            __rawStorage(13, source.storage, source.index + i, 1, 0, __typeTag(T));
+            __rawStorage(1, destination.storage, destination.index + i, 0, 0, __typeTag(T));
+            i = i + 1;
+        }
+        i = 0;
+        while (i < count) {
+            RawPtr<T> from;
+            from.storage = source.storage;
+            from.index = source.index + i;
+            RawPtr<T> to;
+            to.storage = destination.storage;
+            to.index = destination.index + i;
+            initAt(to, takeAt(from));
+            i = i + 1;
+        }
+    }
+}
+
+/** 独占原始容量；备用槽位不默认构造 T，关闭时仅清理已初始化元素。 */
+struct RawStorage<T>{
+    /** 当前独占的原始存储句柄，零表示尚未分配或已经关闭。 */
+    uint64 handle; } impl Closeable for RawStorage<T>{}; impl RawStorage<T> {
+
+    static fn allocate(int64 capacity) -> RawStorage<T> {
+        unsafe {
+            RawStorage<T> result;
+            result.handle = (uint64)__rawStorage(0, 0u, capacity, __rawSize(T), __rawAlign(T), __typeTag(T));
+            return move(result);
+        }
+    }
+
+    fn capacity() -> int64 {
+        if (self.handle == 0u) { return 0; }
+        unsafe { return __rawStorage(4, self.handle, 0, 0, 0, __typeTag(T)); }
+    }
+
+    fn pointer(int64 index) -> RawPtr<T> {
+        assert(self.handle != 0u && index >= 0 && index <= self.capacity());
+        RawPtr<T> result;
+        result.storage = self.handle;
+        result.index = index;
+        return result;
+    }
+
+    fn isInitialized(int64 index) -> bool {
+        unsafe { return __rawStorage(3, self.handle, index, 0, 0, __typeTag(T)) != 0; }
+    }
+
+    fn close() {
+        if (self.handle == 0u) { return; }
+        unsafe {
+            __rawStorage(14, self.handle, 0, 0, 0, __typeTag(T));
+            int64 capacity = __rawStorage(4, self.handle, 0, 0, 0, __typeTag(T));
+            if (__rawStorage(9, self.handle, 0, 0, 0, __typeTag(T)) != 0) {
+                int64 i = 0;
+                while (i < capacity) {
+                    if (__rawStorage(3, self.handle, i, 0, 0, __typeTag(T)) != 0) { dropAt(self.pointer(i)); }
+                    i = i + 1;
+                }
+            }
+            __rawStorage(5, self.handle, 0, 0, 0, __typeTag(T));
+            self.handle = 0u;
+        }
+    }
+};
+
+/** 独占堆上的一个值。默认构造为空，移动时转移所有权，离开作用域时自动释放。 */
+struct Box<T>{
+    /** 内部所有权存储；通过 Box 的方法访问其中的值。 */
+    RawStorage<T> __storage; } impl Closeable for Box<T>{}; impl Box<T> {
+
+    /** 把一个值放入独占的堆盒。可复制的实参可按值传入，转移所有权时使用 move。
+     * @param value 要装箱的值。
+     * @return 持有该值的 Box。
+     */
+    static fn newBox(T value) -> Box<T> {
+        Box<T> result;
+        result.__storage = RawStorage<T>::allocate(1);
+        unsafe { initAt(result.__storage.pointer(0), move value); }
+        return move result;
+    }
+
+    /** 查询当前 Box 是否为空。
+     * @return 默认构造或关闭后为 true。
+     */
+    fn isEmpty() -> bool { return self.__storage.capacity() == 0; }
+
+    /** 复制盒中的值，要求 T 可复制。空盒触发断言。
+     * @return 盒中值的独立副本。
+     */
+    fn get() -> T {
+        assert(!self.isEmpty(), "Box 为空");
+        unsafe { return readAt(self.__storage.pointer(0)); }
+    }
+
+    /** 消耗当前 Box 并释放堆存储。空盒触发断言。
+     * @return 从盒中移出的值。
+     */
+    fn take() -> T {
+        assert(!self.isEmpty(), "Box 为空");
+        Box<T> owner = move self;
+        unsafe { return takeAt(owner.__storage.pointer(0)); }
+    }
+
+    /** 销毁仍在盒中的值并释放堆存储。可以重复关闭。 */
+    fn close() { self.__storage.close(); }
+};
+
+/** 自举集合的原始槽访问边界；算法在下方 Lepus 函数中执行。 */
+unsafe fn __listStorageGuard(int64 handle,int64 operation,int64 index) -> int64 ;
+unsafe fn __listStorageCapacity(int64 handle) -> int64 ;
+unsafe fn __listStorageReserve(int64 handle,int64 capacity) -> int64 ;
+unsafe fn __listStorageSwap(int64 handle,int64 left,int64 right) -> int64 ;
+unsafe fn __listStorageDiscard(int64 handle) -> int64 ;
+unsafe fn __listStorageCloneAppend(int64 destination,int64 source,int64 index) -> int64 ;
+unsafe fn __listStorageNew() -> int64 ;
+unsafe fn __listStorageLength(int64 handle) -> int64 ;
+
+/** 计算有界几何增长容量；先验证 len+need，接近上限时不让倍增溢出。
+ * 空间足够时原样返回 cap，否则一次满足本次需求；不分配或清理元素。
+ */
+fn __bootBufferCapacity(int64 length,int64 need,int64 capacity,int64 minimum,int64 maximum) -> int64 {
+    if(!(length>=0 && need>=0 && capacity>=length && minimum>=0 && maximum>=minimum && capacity<=maximum)){panic("缓冲区容量参数无效");}
+    if(need>maximum-length){panic("缓冲区容量超出上限");}
+    int64 required=length+need;
+    if(required<=capacity){return capacity;}
+    int64 grown=maximum;
+    if(capacity<=maximum/2){grown=capacity*2;}
+    if(grown<required){grown=required;}
+    if(grown<minimum){grown=minimum;}
+    return grown;
+}
+unsafe fn __listStorageMaxCapacity(int64 handle) -> int64 ;
+/** 按本次需求和分配器上限预留槽，不初始化尚未加入的用户元素。 */
+unsafe fn __bootListReserve(int64 handle,int64 requested) {
+    unsafe {
+        int64 capacity=__listStorageCapacity(handle);
+        if(requested<=capacity){return;}
+        int64 maximum=__listStorageMaxCapacity(handle);
+        int64 minimum=8;if(minimum>maximum){minimum=maximum;}
+        __listStorageReserve(handle,__bootBufferCapacity(0,requested,capacity,minimum,maximum));
+    }
+}
+/** 按逻辑下标向左移动元素，清理末尾并保留容量。 */
+inline unsafe fn __bootListRemove(int64 handle,int64 index) -> int64 {
+    unsafe {
+        int64 size=__listStorageGuard(handle,2,index);int64 i=index;
+        while(i+1<size){__listStorageSwap(handle,i,i+1);i=i+1;}
+        __listStorageDiscard(handle);return 0;
+    }
+}
+/** 数值槽可一次清空；剩余拥有值逐槽清理，保留已分配容量。 */
+inline unsafe fn __bootListClear(int64 handle) -> int64 {
+    unsafe {
+        int64 size=__listStorageGuard(handle,4,0);
+        while(size>0){__listStorageDiscard(handle);size=size-1;}return 0;
+    }
+}
+/** 按槽复制独立拥有值，存储内核负责单个值的所有权封送。 */
+inline unsafe fn __bootListCopy(int64 source) -> int64 {
+    unsafe {
+        int64 result=__listStorageNew();int64 size=__listStorageLength(source);__bootListReserve(result,size);
+        int64 i=0;while(i<size){__listStorageCloneAppend(result,source,i);i=i+1;}return result;
+    }
+}
+
+unsafe fn __listStorageAppendI(int64 handle,int64 value,int64 text,int64 layout) -> int64 ;
+unsafe fn __listStorageTakeI(int64 handle,int64 text,int64 layout) -> int64 ;
+unsafe fn __listStorageEqualI(int64 handle,int64 index,int64 value,int64 text,int64 layout) -> int64 ;
+/** 在语言中选择增长策略并追加一个值。 */
+unsafe fn __bootListPushI(int64 handle,int64 value,int64 text,int64 layout) -> int64 {
+    unsafe {
+        int64 size=__listStorageGuard(handle,0,0);__bootListReserve(handle,size+1);
+        return __listStorageAppendI(handle,value,text,layout);
+    }
+}
+/** 先构造新槽，再以相邻槽交换将其移入目标位置。 */
+inline unsafe fn __bootListInsertI(int64 handle,int64 index,int64 value,int64 text,int64 layout) -> int64 {
+    unsafe {
+        int64 size=__listStorageGuard(handle,1,index);__bootListReserve(handle,size+1);
+        __listStorageAppendI(handle,value,text,layout);
+        int64 i=size;while(i>index){__listStorageSwap(handle,i,i-1);i=i-1;}return 0;
+    }
+}
+/** 移出末尾槽；空表在结构验证处报告错误。 */
+inline unsafe fn __bootListPopI(int64 handle,int64 text,int64 layout) -> int64 {
+    unsafe {
+        __listStorageGuard(handle,3,0);return __listStorageTakeI(handle,text,layout);
+    }
+}
+/** 遍历有效槽，返回首个相同值的下标。 */
+unsafe fn __bootListFindI(int64 handle,int64 value,int64 text,int64 layout) -> int64 {
+    unsafe {
+        int64 size=__listStorageLength(handle);int64 i=0;
+        while(i<size){if(__listStorageEqualI(handle,i,value,text,layout)!=0){return i;}i=i+1;}return 0-1;
+    }
+}
+
+unsafe fn __listStorageAppendF(int64 handle,float64 value,int64 text,int64 layout) -> int64 ;
+unsafe fn __listStorageTakeF(int64 handle,int64 text,int64 layout) -> float64 ;
+unsafe fn __listStorageEqualF(int64 handle,int64 index,float64 value,int64 text,int64 layout) -> int64 ;
+/** 在语言中选择增长策略并追加一个值。 */
+inline unsafe fn __bootListPushF(int64 handle,float64 value,int64 text,int64 layout) -> int64 {
+    unsafe {
+        int64 size=__listStorageGuard(handle,0,0);__bootListReserve(handle,size+1);
+        return __listStorageAppendF(handle,value,text,layout);
+    }
+}
+/** 先构造新槽，再以相邻槽交换将其移入目标位置。 */
+inline unsafe fn __bootListInsertF(int64 handle,int64 index,float64 value,int64 text,int64 layout) -> int64 {
+    unsafe {
+        int64 size=__listStorageGuard(handle,1,index);__bootListReserve(handle,size+1);
+        __listStorageAppendF(handle,value,text,layout);
+        int64 i=size;while(i>index){__listStorageSwap(handle,i,i-1);i=i-1;}return 0;
+    }
+}
+/** 移出末尾槽；空表在结构验证处报告错误。 */
+inline unsafe fn __bootListPopF(int64 handle,int64 text,int64 layout) -> float64 {
+    unsafe {
+        __listStorageGuard(handle,3,0);return __listStorageTakeF(handle,text,layout);
+    }
+}
+/** 遍历有效槽，返回首个相同值的下标。 */
+inline unsafe fn __bootListFindF(int64 handle,float64 value,int64 text,int64 layout) -> int64 {
+    unsafe {
+        int64 size=__listStorageLength(handle);int64 i=0;
+        while(i<size){if(__listStorageEqualF(handle,i,value,text,layout)!=0){return i;}i=i+1;}return 0-1;
+    }
+}
+
+/** 哈希容器仅暴露槽位和单值封送；所有探测与增长策略在语言内实现。 */
+unsafe fn __mapStorageState(int64 handle,int64 operation,int64 index,int64 value) -> int64 ;
+unsafe fn __mapStorageCommit(int64 handle,int64 index,int64 hash) -> int64 ;
+unsafe fn __mapStorageErase(int64 handle,int64 index) -> int64 ;
+unsafe fn __mapStorageEmptyLike(int64 handle) -> int64 ;
+unsafe fn __mapStorageCloneAppend(int64 destination,int64 source,int64 index) -> int64 ;
+
+/** 将哈希位模式映射到槽数组，负哈希仍按无符号位模式取模。 */
+inline fn __bootMapHome(int64 hash,int64 capacity) -> int64 { return (int64)((uint64)hash%(uint64)capacity); }
+/** 顺序探测的下一槽；所有索引均在槽数组范围内。 */
+inline fn __bootMapNext(int64 slot,int64 capacity) -> int64 {
+    if (slot+1==capacity) { return 0; }
+    return slot+1;
+}
+/** 从起始槽向后到目标槽的循环距离。 */
+inline fn __bootMapDistance(int64 slot,int64 home,int64 capacity) -> int64 {
+    if (slot>=home) { return slot-home; }
+    return capacity-(home-slot);
+}
+/** 读取一个有效标志与密集位置编码，零代表无值。 */
+inline unsafe fn __bootMapSlot(int64 handle,int64 index) -> int64 { unsafe { return __mapStorageState(handle,3,index,0); } }
+/** 按缓存 HashKey 放置一个已初始化项，不执行键比较或用户回调。 */
+inline unsafe fn __bootMapPlace(int64 handle,int64 entry,int64 hash,int64 capacity) {
+    unsafe {
+        int64 slot=__bootMapHome(hash,capacity);
+        while (__bootMapSlot(handle,slot)!=0) { slot=__bootMapNext(slot,capacity); }
+        __mapStorageState(handle,4,slot,entry+1);
+    }
+}
+/** 重建槽位数组，值与键保持原存储，不产生用户元素副本。 */
+inline unsafe fn __bootMapRehash(int64 handle,int64 capacity,int64 size) {
+    unsafe {
+        __mapStorageState(handle,5,0,capacity); int64 i=0;
+        while (i<size) { __bootMapPlace(handle,i,__mapStorageState(handle,7,i,0),capacity); i=i+1; }
+        __mapStorageState(handle,6,0,0);
+    }
+}
+/** 宿主修改后按需恢复语言索引，无 Hash 的 Equal 契约仍使用线性查询。 */
+inline unsafe fn __bootMapEnsure(int64 handle) -> int64 {
+    unsafe {
+        int64 capacity=__mapStorageState(handle,14,0,0);
+        if (capacity>=0) { return capacity; }
+        if (__mapStorageState(handle,8,0,0)==0) { __mapStorageState(handle,5,0,0); __mapStorageState(handle,6,0,0); return 0; }
+        int64 size=__mapStorageState(handle,0,0,0); capacity=__mapStorageState(handle,1,0,0);
+        int64 maximum=__mapStorageState(handle,9,0,0); int64 minimum=16;if(minimum>maximum){minimum=maximum;}
+        assert(size<=maximum/2,"Map/Set 索引容量超出上限");
+        int64 required=size*2;if(required==0){required=1;}
+        capacity=__bootBufferCapacity(0,required,capacity,minimum,maximum);
+        __bootMapRehash(handle,capacity,size); return capacity;
+    }
+}
+/** 查找已恢复索引后预留插入空间，返回索引容量；零代表线性查询。 */
+inline unsafe fn __bootMapGrow(int64 handle) -> int64 {
+    unsafe {
+        int64 size=__mapStorageState(handle,0,0,0); int64 dense=__mapStorageState(handle,10,0,0);
+        if(size==dense){
+            int64 maximum=__mapStorageState(handle,11,0,0);int64 minimum=8;if(minimum>maximum){minimum=maximum;}
+            __mapStorageState(handle,12,0,__bootBufferCapacity(size,1,dense,minimum,maximum));
+        }
+        int64 capacity=__mapStorageState(handle,1,0,0);
+        if(capacity>0 && size>=capacity/2){
+            int64 maximum=__mapStorageState(handle,9,0,0);int64 minimum=16;if(minimum>maximum){minimum=maximum;}
+            assert(size<maximum/2,"Map/Set 索引容量超出上限");
+            capacity=__bootBufferCapacity(0,(size+1)*2,capacity,minimum,maximum);
+            __bootMapRehash(handle,capacity,size);
+        }
+        return capacity;
+    }
+}
+/** 已知槽号时定位其索引位置，不重复调用用户 Equal。 */
+inline unsafe fn __bootMapLocate(int64 handle,int64 entry,int64 hash,int64 capacity) -> int64 {
+    unsafe {
+        int64 at=__bootMapHome(hash,capacity);
+        while (__bootMapSlot(handle,at)!=entry+1) { at=__bootMapNext(at,capacity); }
+        return at;
+    }
+}
+/** 删除保留容量，密集槽以末项补洞，开放寻址索引使用后移修复。 */
+inline unsafe fn __bootMapErase(int64 handle,int64 entry,int64 hash) {
+    unsafe {
+        int64 size=__mapStorageState(handle,0,0,0);
+        int64 capacity=__mapStorageState(handle,1,0,0);
+        if (capacity==0) { __mapStorageErase(handle,entry); __mapStorageState(handle,6,0,0); return; }
+        int64 hole=__bootMapLocate(handle,entry,hash,capacity);
+        if (entry!=size-1) {
+            int64 last=__bootMapLocate(handle,size-1,__mapStorageState(handle,7,size-1,0),capacity);
+            __mapStorageState(handle,4,last,entry+1);
+        }
+        __mapStorageState(handle,4,hole,0); __mapStorageErase(handle,entry);
+        int64 at=__bootMapNext(hole,capacity);
+        while (true) {
+            int64 value=__bootMapSlot(handle,at);
+            if (value==0) { break; }
+            int64 home=__bootMapHome(__mapStorageState(handle,7,value-1,0),capacity);
+            if (__bootMapDistance(at,home,capacity)>=__bootMapDistance(hole,home,capacity)) {
+                __mapStorageState(handle,4,hole,value); __mapStorageState(handle,4,at,0); hole=at;
+            }
+            at=__bootMapNext(at,capacity);
+        }
+        __mapStorageState(handle,6,0,0);
+    }
+}
+/** 清理拥有值并保留槽数组供后续插入复用。 */
+inline unsafe fn __bootMapClear(int64 handle) -> int64 {
+    unsafe {
+        int64 size=__mapStorageState(handle,0,0,0);
+        while (size>0) { __mapStorageErase(handle,size-1); size=size-1; }
+        int64 capacity=__mapStorageState(handle,1,0,0);
+        __mapStorageState(handle,5,0,capacity); __mapStorageState(handle,6,0,0); return 0;
+    }
+}
+/** 按槽复制独立值及键协议，随后重建索引，不执行 Hash/Equal 用户回调。 */
+inline unsafe fn __bootMapCopy(int64 source) -> int64 {
+    unsafe {
+        int64 result=__mapStorageEmptyLike(source); int64 size=__mapStorageState(source,0,0,0); int64 i=0;
+        if(size>0){
+            int64 maximum=__mapStorageState(result,11,0,0);int64 minimum=8;if(minimum>maximum){minimum=maximum;}
+            __mapStorageState(result,12,0,__bootBufferCapacity(0,size,0,minimum,maximum));
+        }
+        while (i<size) { __mapStorageCloneAppend(result,source,i); i=i+1; }
+        __bootMapEnsure(result); return result;
+    }
+}
+
+unsafe fn __mapStorageHashI(int64 handle,int64 key,int64 text,int64 layout) -> int64 ;
+unsafe fn __mapStorageMatchI(int64 handle,int64 entry,int64 key,int64 text,int64 layout) -> int64 ;
+unsafe fn __setStorageAppendI(int64 handle,int64 key,int64 text,int64 layout,int64 hash) -> int64 ;
+/** 先比较缓存 HashKey，再调用精确键比较；空槽终止探测。 */
+inline unsafe fn __bootMapFindI(int64 handle,int64 key,int64 text,int64 layout,int64 hash) -> int64 {
+    unsafe {
+        int64 capacity=__bootMapEnsure(handle);
+        if (capacity==0) {
+            int64 size=__mapStorageState(handle,0,0,0); int64 i=0;
+            while (i<size) { if (__mapStorageMatchI(handle,i,key,text,layout)!=0) { return i; } i=i+1; }
+            return 0-1;
+        }
+        int64 slot=__bootMapHome(hash,capacity); int64 visited=0;
+        while (visited<capacity) {
+            int64 entry=__mapStorageState(handle,15,slot,hash); if (entry==0) { return 0-1; }
+            if (entry>0 && __mapStorageMatchI(handle,entry-1,key,text,layout)!=0) { return entry-1; }
+            slot=__bootMapNext(slot,capacity); visited=visited+1;
+        }
+        return 0-1;
+    }
+}
+/** 查询只产生一个 Hash 值，不构造 Option 或中间键值容器。 */
+inline unsafe fn __bootMapHasI(int64 handle,int64 key,int64 text,int64 layout) -> int64 {
+    unsafe {
+        int64 hash=__mapStorageHashI(handle,key,text,layout);
+        if (__bootMapFindI(handle,key,text,layout,hash)>=0) { return 1; } return 0;
+    }
+}
+/** 查找后移除一个项，命中时返回一。 */
+inline unsafe fn __bootMapRemoveI(int64 handle,int64 key,int64 text,int64 layout) -> int64 {
+    unsafe {
+        int64 hash=__mapStorageHashI(handle,key,text,layout);
+        int64 entry=__bootMapFindI(handle,key,text,layout,hash);
+        if (entry<0) { return 0; } __bootMapErase(handle,entry,hash); return 1;
+    }
+}
+/** Set 使用自己的槽数组，重复插入不复制用户元素。 */
+unsafe fn __setStoragePrepareI(int64 handle,int64 key,int64 text,int64 layout) -> int64 ;
+inline unsafe fn __bootSetAddI(int64 handle,int64 key,int64 text,int64 layout) -> int64 {
+    unsafe {
+        __setStoragePrepareI(handle,key,text,layout);
+        int64 hash=__mapStorageHashI(handle,key,text,layout);
+        if (__bootMapFindI(handle,key,text,layout,hash)>=0) { __setStorageCancel(handle); return 0; }
+        int64 capacity=__bootMapGrow(handle); int64 entry=__setStorageAppendI(handle,key,text,layout,hash);
+        if (capacity>0) { __bootMapPlace(handle,entry,hash,capacity); }
+        __mapStorageState(handle,6,0,0); return 0;
+    }
+}
+
+unsafe fn __mapStorageHashF(int64 handle,float64 key,int64 text,int64 layout) -> int64 ;
+unsafe fn __mapStorageMatchF(int64 handle,int64 entry,float64 key,int64 text,int64 layout) -> int64 ;
+unsafe fn __setStorageAppendF(int64 handle,float64 key,int64 text,int64 layout,int64 hash) -> int64 ;
+/** 先比较缓存 HashKey，再调用精确键比较；空槽终止探测。 */
+inline unsafe fn __bootMapFindF(int64 handle,float64 key,int64 text,int64 layout,int64 hash) -> int64 {
+    unsafe {
+        int64 capacity=__bootMapEnsure(handle);
+        if (capacity==0) {
+            int64 size=__mapStorageState(handle,0,0,0); int64 i=0;
+            while (i<size) { if (__mapStorageMatchF(handle,i,key,text,layout)!=0) { return i; } i=i+1; }
+            return 0-1;
+        }
+        int64 slot=__bootMapHome(hash,capacity); int64 visited=0;
+        while (visited<capacity) {
+            int64 entry=__mapStorageState(handle,15,slot,hash); if (entry==0) { return 0-1; }
+            if (entry>0 && __mapStorageMatchF(handle,entry-1,key,text,layout)!=0) { return entry-1; }
+            slot=__bootMapNext(slot,capacity); visited=visited+1;
+        }
+        return 0-1;
+    }
+}
+/** 查询只产生一个 Hash 值，不构造 Option 或中间键值容器。 */
+inline unsafe fn __bootMapHasF(int64 handle,float64 key,int64 text,int64 layout) -> int64 {
+    unsafe {
+        int64 hash=__mapStorageHashF(handle,key,text,layout);
+        if (__bootMapFindF(handle,key,text,layout,hash)>=0) { return 1; } return 0;
+    }
+}
+/** 查找后移除一个项，命中时返回一。 */
+inline unsafe fn __bootMapRemoveF(int64 handle,float64 key,int64 text,int64 layout) -> int64 {
+    unsafe {
+        int64 hash=__mapStorageHashF(handle,key,text,layout);
+        int64 entry=__bootMapFindF(handle,key,text,layout,hash);
+        if (entry<0) { return 0; } __bootMapErase(handle,entry,hash); return 1;
+    }
+}
+/** Set 使用自己的槽数组，重复插入不复制用户元素。 */
+unsafe fn __setStoragePrepareF(int64 handle,float64 key,int64 text,int64 layout) -> int64 ;
+inline unsafe fn __bootSetAddF(int64 handle,float64 key,int64 text,int64 layout) -> int64 {
+    unsafe {
+        __setStoragePrepareF(handle,key,text,layout);
+        int64 hash=__mapStorageHashF(handle,key,text,layout);
+        if (__bootMapFindF(handle,key,text,layout,hash)>=0) { __setStorageCancel(handle); return 0; }
+        int64 capacity=__bootMapGrow(handle); int64 entry=__setStorageAppendF(handle,key,text,layout,hash);
+        if (capacity>0) { __bootMapPlace(handle,entry,hash,capacity); }
+        __mapStorageState(handle,6,0,0); return 0;
+    }
+}
+
+unsafe fn __mapStorageReadI(int64 handle,int64 entry,int64 text,int64 layout) -> int64 ;
+unsafe fn __mapStoragePrepareII(int64 handle,int64 key,int64 keyText,int64 keyLayout,int64 value,int64 valueText,int64 valueLayout) -> int64 ;
+/** 写入先复制值，再执行键协议；提交后只更新索引槽。 */
+inline unsafe fn __bootMapPutII(int64 handle,int64 key,int64 keyText,int64 keyLayout,int64 value,int64 valueText,int64 valueLayout) -> int64 {
+    unsafe {
+        __mapStoragePrepareII(handle,key,keyText,keyLayout,value,valueText,valueLayout);
+        int64 hash=__mapStorageHashI(handle,key,keyText,keyLayout);
+        int64 entry=__bootMapFindI(handle,key,keyText,keyLayout,hash); bool fresh=entry<0;
+        int64 capacity=0; if (fresh) { capacity=__bootMapGrow(handle); }
+        entry=__mapStorageCommit(handle,entry,hash);
+        if (capacity>0) { __bootMapPlace(handle,entry,hash,capacity); }
+        __mapStorageState(handle,6,0,0); return 0;
+    }
+}
+/** 取得命中项的独立值，缺失键由单槽读取边界报告。 */
+inline unsafe fn __bootMapGetII(int64 handle,int64 key,int64 keyText,int64 keyLayout,int64 valueText,int64 valueLayout) -> int64 {
+    unsafe {
+        int64 hash=__mapStorageHashI(handle,key,keyText,keyLayout);
+        int64 entry=__bootMapFindI(handle,key,keyText,keyLayout,hash);
+        return __mapStorageReadI(handle,entry,valueText,valueLayout);
+    }
+}
+unsafe fn __mapStoragePrepareFI(int64 handle,float64 key,int64 keyText,int64 keyLayout,int64 value,int64 valueText,int64 valueLayout) -> int64 ;
+/** 写入先复制值，再执行键协议；提交后只更新索引槽。 */
+inline unsafe fn __bootMapPutFI(int64 handle,float64 key,int64 keyText,int64 keyLayout,int64 value,int64 valueText,int64 valueLayout) -> int64 {
+    unsafe {
+        __mapStoragePrepareFI(handle,key,keyText,keyLayout,value,valueText,valueLayout);
+        int64 hash=__mapStorageHashF(handle,key,keyText,keyLayout);
+        int64 entry=__bootMapFindF(handle,key,keyText,keyLayout,hash); bool fresh=entry<0;
+        int64 capacity=0; if (fresh) { capacity=__bootMapGrow(handle); }
+        entry=__mapStorageCommit(handle,entry,hash);
+        if (capacity>0) { __bootMapPlace(handle,entry,hash,capacity); }
+        __mapStorageState(handle,6,0,0); return 0;
+    }
+}
+/** 取得命中项的独立值，缺失键由单槽读取边界报告。 */
+inline unsafe fn __bootMapGetFI(int64 handle,float64 key,int64 keyText,int64 keyLayout,int64 valueText,int64 valueLayout) -> int64 {
+    unsafe {
+        int64 hash=__mapStorageHashF(handle,key,keyText,keyLayout);
+        int64 entry=__bootMapFindF(handle,key,keyText,keyLayout,hash);
+        return __mapStorageReadI(handle,entry,valueText,valueLayout);
+    }
+}
+
+unsafe fn __mapStorageReadF(int64 handle,int64 entry,int64 text,int64 layout) -> float64 ;
+unsafe fn __mapStoragePrepareIF(int64 handle,int64 key,int64 keyText,int64 keyLayout,float64 value,int64 valueText,int64 valueLayout) -> int64 ;
+/** 写入先复制值，再执行键协议；提交后只更新索引槽。 */
+inline unsafe fn __bootMapPutIF(int64 handle,int64 key,int64 keyText,int64 keyLayout,float64 value,int64 valueText,int64 valueLayout) -> int64 {
+    unsafe {
+        __mapStoragePrepareIF(handle,key,keyText,keyLayout,value,valueText,valueLayout);
+        int64 hash=__mapStorageHashI(handle,key,keyText,keyLayout);
+        int64 entry=__bootMapFindI(handle,key,keyText,keyLayout,hash); bool fresh=entry<0;
+        int64 capacity=0; if (fresh) { capacity=__bootMapGrow(handle); }
+        entry=__mapStorageCommit(handle,entry,hash);
+        if (capacity>0) { __bootMapPlace(handle,entry,hash,capacity); }
+        __mapStorageState(handle,6,0,0); return 0;
+    }
+}
+/** 取得命中项的独立值，缺失键由单槽读取边界报告。 */
+inline unsafe fn __bootMapGetIF(int64 handle,int64 key,int64 keyText,int64 keyLayout,int64 valueText,int64 valueLayout) -> float64 {
+    unsafe {
+        int64 hash=__mapStorageHashI(handle,key,keyText,keyLayout);
+        int64 entry=__bootMapFindI(handle,key,keyText,keyLayout,hash);
+        return __mapStorageReadF(handle,entry,valueText,valueLayout);
+    }
+}
+unsafe fn __mapStoragePrepareFF(int64 handle,float64 key,int64 keyText,int64 keyLayout,float64 value,int64 valueText,int64 valueLayout) -> int64 ;
+/** 写入先复制值，再执行键协议；提交后只更新索引槽。 */
+inline unsafe fn __bootMapPutFF(int64 handle,float64 key,int64 keyText,int64 keyLayout,float64 value,int64 valueText,int64 valueLayout) -> int64 {
+    unsafe {
+        __mapStoragePrepareFF(handle,key,keyText,keyLayout,value,valueText,valueLayout);
+        int64 hash=__mapStorageHashF(handle,key,keyText,keyLayout);
+        int64 entry=__bootMapFindF(handle,key,keyText,keyLayout,hash); bool fresh=entry<0;
+        int64 capacity=0; if (fresh) { capacity=__bootMapGrow(handle); }
+        entry=__mapStorageCommit(handle,entry,hash);
+        if (capacity>0) { __bootMapPlace(handle,entry,hash,capacity); }
+        __mapStorageState(handle,6,0,0); return 0;
+    }
+}
+/** 取得命中项的独立值，缺失键由单槽读取边界报告。 */
+inline unsafe fn __bootMapGetFF(int64 handle,float64 key,int64 keyText,int64 keyLayout,int64 valueText,int64 valueLayout) -> float64 {
+    unsafe {
+        int64 hash=__mapStorageHashF(handle,key,keyText,keyLayout);
+        int64 entry=__bootMapFindF(handle,key,keyText,keyLayout,hash);
+        return __mapStorageReadF(handle,entry,valueText,valueLayout);
+    }
+}
+
+unsafe fn __setStorageCancel(int64 handle) -> int64 ;
+
+/** 保留向零截断及独立失败哨兵，不在失败路径执行浮点到整数转换。 */
+inline fn __tryToInt32(float64 value) -> int64 {
+    if (value> -2147483649.0 && value<2147483648.0) { return (int64)value; }
+    return 2147483648;
+}
+/** 有限且可表示时才执行整数转换，诊断保留原接口含义。 */
+inline fn __toInt64(float64 value) -> int64 {
+    if (!(value>= -9223372036854775808.0 && value<9223372036854775808.0)) {
+        panic("std::core::toInt64：浮点值不是有限数或超出 int64 范围");
+    }
+    return (int64)value;
+}
+/** 语言浮点槽使用 binary64；通过不安全引用取得同一槽的原始位。 */
+fn __bootFloat64Bits(float64 value) -> uint64 {
+    unsafe { BarePtr<float64> source=pointerFromAddress<float64>((int64)&value); BarePtr<uint64> raw=source.castTo<uint64>(); uint64 &mut bits=dereference<uint64>(raw); return *bits; }
+}
+/** 取得 binary64 原始位代表的浮点值，不进行整数数值转换。 */
+fn __bootFloat64FromBits(uint64 bits) -> float64 {
+    unsafe { BarePtr<uint64> source=pointerFromAddress<uint64>((int64)&bits); BarePtr<float64> raw=source.castTo<float64>(); float64 &mut value=dereference<float64>(raw); return *value; }
+}
+/** binary32 值已精确归一化到语言浮点槽，恢复其指数与尾数。 */
+fn __bootFloat32Bits(float32 value) -> uint64 {
+    uint64 raw=__bootFloat64Bits((float64)value);
+    uint64 sign=(raw>>63)<<31; uint64 exponent=(raw>>52)&2047u;
+    uint64 fraction=raw&4503599627370495u;
+    if (exponent==2047u) {
+        uint64 payload=fraction>>29;
+        if (fraction!=0u && payload==0u) { payload=4194304u; }
+        return sign|2139095040u|payload;
+    }
+    if (exponent==0u) { return sign; }
+    if (exponent>896u) { return sign|((exponent-896u)<<23)|(fraction>>29); }
+    return sign|((fraction|4503599627370496u)>>(926u-exponent));
+}
+/** 精确构造可由 binary32 表示的 binary64 槽，再恢复 binary32 类型。 */
+fn __bootFloat32FromBits(uint64 bits) -> float32 {
+    uint64 sign=((bits>>31)&1u)<<63;
+    uint64 exponent=(bits>>23)&255u; uint64 fraction=bits&8388607u; uint64 raw=sign;
+    if (exponent==255u) { raw=raw|9218868437227405312u|(fraction<<29); }
+    elif (exponent>0u) { raw=raw|((exponent+896u)<<52)|(fraction<<29); }
+    elif (fraction>0u) {
+        uint64 leading=0u; uint64 top=fraction;
+        while (top>1u) { top=top>>1; leading=leading+1u; }
+        raw=raw|((leading+874u)<<52)|((fraction-(1u<<leading))<<(52u-leading));
+    }
+    return (float32)__bootFloat64FromBits(raw);
+}
+/** 按指定字节宽度翻转有效位，用于显式大端格式。 */
+inline fn __bootSwapBytes(uint64 bits,int64 count) -> uint64 {
+    uint64 result=0u; int64 i=0;
+    while (i<count) { result=(result<<8)|(bits&255u); bits=bits>>8; i=i+1; }
+    return result;
+}
+
+/** 按指定字节序编码 IEEE 754，不依赖宿主胶水。 */
+inline fn __float32ToBytes(float32 value,bool bigEndian) -> List<uint8> {
+    List<uint8> result; uint64 bits=__bootFloat32Bits(value);
+    if (bigEndian) { bits=__bootSwapBytes(bits,4); }
+    int64 i=0; while (i<4) { result.push((uint8)(bits&255u)); bits=bits>>8; i=i+1; }
+    return result;
+}
+/** 列表入口在读取前校验完整输入长度。 */
+inline fn __bytesToFloat32(List<uint8> bytes,bool bigEndian) -> float32 {
+    if (bytes.len()<4) { panic("IEEE 754 转换：字节不足"); }
+    uint64 bits=0u; int64 i=0;
+    while (i<4) { bits=bits|((uint64)bytes[i]<<(i*8)); i=i+1; }
+    if (bigEndian) { bits=__bootSwapBytes(bits,4); }
+    return __bootFloat32FromBits(bits);
+}
+/** 整段检查后复制输入字节，避免越界时部分读取。 */
+inline fn __arrayToFloat32(uint8 &const bytes,bool bigEndian) -> float32 {
+    uint64 bits=0u; unsafe { BarePtr<uint64> target=pointerFromAddress<uint64>((int64)&bits); BarePtr<uint8> source=pointerFromAddress<uint8>((int64)address(bytes)); memcpy<uint8,uint8>(target.castTo<uint8>(),source,4); }
+    if (bigEndian) { bits=__bootSwapBytes(bits,4); }
+    return __bootFloat32FromBits(bits);
+}
+/** 整段检查后一次写入，失败时不留下部分编码结果。 */
+inline fn __float32ToArray(float32 value,uint8 &mut bytes,bool bigEndian) -> bool {
+    uint64 bits=__bootFloat32Bits(value);
+    if (bigEndian) { bits=__bootSwapBytes(bits,4); }
+    unsafe { BarePtr<uint64> source=pointerFromAddress<uint64>((int64)&bits); BarePtr<uint8> target=pointerFromAddress<uint8>((int64)address(bytes)); memcpy<uint8,uint8>(target,source.castTo<uint8>(),4); } return true;
+}
+
+/** 按指定字节序编码 IEEE 754，不依赖宿主胶水。 */
+inline fn __float64ToBytes(float64 value,bool bigEndian) -> List<uint8> {
+    List<uint8> result; uint64 bits=__bootFloat64Bits(value);
+    if (bigEndian) { bits=__bootSwapBytes(bits,8); }
+    int64 i=0; while (i<8) { result.push((uint8)(bits&255u)); bits=bits>>8; i=i+1; }
+    return result;
+}
+/** 列表入口在读取前校验完整输入长度。 */
+inline fn __bytesToFloat64(List<uint8> bytes,bool bigEndian) -> float64 {
+    if (bytes.len()<8) { panic("IEEE 754 转换：字节不足"); }
+    uint64 bits=0u; int64 i=0;
+    while (i<8) { bits=bits|((uint64)bytes[i]<<(i*8)); i=i+1; }
+    if (bigEndian) { bits=__bootSwapBytes(bits,8); }
+    return __bootFloat64FromBits(bits);
+}
+/** 整段检查后复制输入字节，避免越界时部分读取。 */
+inline fn __arrayToFloat64(uint8 &const bytes,bool bigEndian) -> float64 {
+    uint64 bits=0u; unsafe { BarePtr<uint64> target=pointerFromAddress<uint64>((int64)&bits); BarePtr<uint8> source=pointerFromAddress<uint8>((int64)address(bytes)); memcpy<uint8,uint8>(target.castTo<uint8>(),source,8); }
+    if (bigEndian) { bits=__bootSwapBytes(bits,8); }
+    return __bootFloat64FromBits(bits);
+}
+/** 整段检查后一次写入，失败时不留下部分编码结果。 */
+inline fn __float64ToArray(float64 value,uint8 &mut bytes,bool bigEndian) -> bool {
+    uint64 bits=__bootFloat64Bits(value);
+    if (bigEndian) { bits=__bootSwapBytes(bits,8); }
+    unsafe { BarePtr<uint64> source=pointerFromAddress<uint64>((int64)&bits); BarePtr<uint8> target=pointerFromAddress<uint8>((int64)address(bytes)); memcpy<uint8,uint8>(target,source.castTo<uint8>(),8); } return true;
+}
+
+/** 标准算法调用期间固定源容器寿命，正常和失败退出均清理。 */
+fn __algorithmLease<T>(List<T> source) -> Any ;
+
+/** 逐项调用语言函数值，结果与输入各自拥有值；租约保护整个回调序列。 */
+fn __bootAlgorithmMap<T,R>(List<T> source,R fn(T) callback) -> List<R> {
+    Any lease=__algorithmLease<T>(source);
+    List<R> result; int64 i=0; int64 size=source.len();
+    while (i<size) { result.push(callback(source[i])); i=i+1; }
+    return result;
+}
+/** 保留谓词命中的独立值，不改变输入表。 */
+fn __bootAlgorithmFilter<T>(List<T> source,bool fn(T) callback) -> List<T> {
+    Any lease=__algorithmLease<T>(source);
+    List<T> result; int64 i=0; int64 size=source.len();
+    while (i<size) { if (callback(source[i])) { result.push(source[i]); } i=i+1; }
+    return result;
+}
+/** 短路判断所有元素；空表返回 true。 */
+fn __bootAlgorithmAll<T>(List<T> source,bool fn(T) callback) -> bool {
+    Any lease=__algorithmLease<T>(source); int64 i=0; int64 size=source.len();
+    while (i<size) { if (!callback(source[i])) { return false; } i=i+1; }
+    return true;
+}
+/** 短路判断至少一个元素；空表返回 false。 */
+fn __bootAlgorithmAny<T>(List<T> source,bool fn(T) callback) -> bool {
+    Any lease=__algorithmLease<T>(source); int64 i=0; int64 size=source.len();
+    while (i<size) { if (callback(source[i])) { return true; } i=i+1; }
+    return false;
+}
+/** 从独立初值顺序归约，正常与提前退出均清理租约和中间拥有值。 */
+fn __bootAlgorithmFold<T>(List<T> source,T initial,T fn(T,T) callback) -> T {
+    Any lease=__algorithmLease<T>(source); int64 i=0; int64 size=source.len();
+    while (i<size) { initial=callback(initial,source[i]); i=i+1; }
+    return initial;
+}
+/** 以首个元素为初值；空表拒绝，单元素也返回独立拥有值。 */
+fn __bootAlgorithmReduce<T>(List<T> source,T fn(T,T) callback) -> T {
+    Any lease=__algorithmLease<T>(source); int64 size=source.len();
+    if (size==0) { panic("std::core::algorithms::reduce 不能作用在空表上（要给初值就用 fold）"); }
+    T result=source[0]; int64 i=1;
+    while (i<size) { result=callback(result,source[i]); i=i+1; }
+    return result;
+}
+/** 谓词计数使用相同的全程租约与调用顺序。 */
+fn __bootAlgorithmCountIf<T>(List<T> source,bool fn(T) callback) -> int64 {
+    Any lease=__algorithmLease<T>(source); int64 i=0; int64 count=0; int64 size=source.len();
+    while (i<size) { if (callback(source[i])) { count=count+1; } i=i+1; }
+    return count;
+}
+
+/** 单槽比较保留宿主值键的排序规则，遍历与选择由语言实现。 */
+unsafe fn __listStorageCompareIndex(int64 source,int64 left,int64 right) -> int64 ;
+
+unsafe fn __listStorageCompareI(int64 source,int64 index,int64 value,int64 text,int64 layout) -> int64 ;
+unsafe fn __listStorageReadI(int64 source,int64 index,int64 text,int64 layout) -> int64 ;
+unsafe fn __listStorageCloneI(int64 value,int64 text,int64 layout) -> int64 ;
+/** 使用同一值键判等，计数不构造元素副本。 */
+inline unsafe fn __bootListCountI(int64 source,int64 value,int64 text,int64 layout) -> int64 {
+    unsafe {
+        int64 size=__listStorageLength(source); int64 i=0; int64 count=0;
+        while (i<size) { if (__listStorageEqualI(source,i,value,text,layout)!=0) { count=count+1; } i=i+1; }
+        return count;
+    }
+}
+/** lower_bound 保留相等元素的首个位置。 */
+inline unsafe fn __bootListBinarySearchI(int64 source,int64 value,int64 text,int64 layout) -> int64 {
+    unsafe {
+        int64 low=0; int64 high=__listStorageLength(source); int64 size=high;
+        while (low<high) { int64 middle=low+(high-low)/2;
+            if (__listStorageCompareI(source,middle,value,text,layout)<0) { low=middle+1; } else { high=middle; }
+        }
+        if (low==size) { return -1; }
+        if (__listStorageEqualI(source,low,value,text,layout)!=0) { return low; }
+        return -1;
+    }
+}
+/** 按原始顺序累加，保留浮点舍入次序。 */
+inline unsafe fn __bootListSumI(int64 source,int64 floating) -> int64 {
+    unsafe {
+        int64 total=0; int64 i=0; int64 size=__listStorageLength(source);
+        while (i<size) { total=total+__listStorageReadI(source,i,0,0); i=i+1; }
+        return total;
+    }
+}
+
+/** 只复制最终选中的值，等值时保留首个参数。 */
+inline unsafe fn __bootListMinI(int64 source,int64 first,int64 text,int64 layout) -> int64 {
+    unsafe {
+        int64 best=-1; int64 i=0; int64 size=__listStorageLength(source);
+        while (i<size) { int64 relation=0;
+            if (best<0) { relation=__listStorageCompareI(source,i,first,text,layout); }
+            else { relation=__listStorageCompareIndex(source,i,best); }
+            if (relation<0) { best=i; } i=i+1;
+        }
+        if (best<0) { return __listStorageCloneI(first,text,layout); }
+        return __listStorageReadI(source,best,text,layout);
+    }
+}
+
+/** 只复制最终选中的值，等值时保留首个参数。 */
+inline unsafe fn __bootListMaxI(int64 source,int64 first,int64 text,int64 layout) -> int64 {
+    unsafe {
+        int64 best=-1; int64 i=0; int64 size=__listStorageLength(source);
+        while (i<size) { int64 relation=0;
+            if (best<0) { relation=__listStorageCompareI(source,i,first,text,layout); }
+            else { relation=__listStorageCompareIndex(source,i,best); }
+            if (relation>0) { best=i; } i=i+1;
+        }
+        if (best<0) { return __listStorageCloneI(first,text,layout); }
+        return __listStorageReadI(source,best,text,layout);
+    }
+}
+
+/** 验证边界顺序后返回独立拥有值。 */
+inline unsafe fn __bootListClampI(int64 source,int64 value,int64 text,int64 layout) -> int64 {
+    unsafe {
+        if (__listStorageLength(source)!=2) { panic("std::core::algorithms::clamp 的边界胶水需要 low/high 两项"); }
+        if (__listStorageCompareIndex(source,1,0)<0) { panic("std::core::algorithms::clamp 要求 low <= high"); }
+        if (__listStorageCompareI(source,0,value,text,layout)>0) { return __listStorageReadI(source,0,text,layout); }
+        if (__listStorageCompareI(source,1,value,text,layout)<0) { return __listStorageReadI(source,1,text,layout); }
+        return __listStorageCloneI(value,text,layout);
+    }
+}
+
+unsafe fn __listStorageCompareF(int64 source,int64 index,float64 value,int64 text,int64 layout) -> int64 ;
+unsafe fn __listStorageReadF(int64 source,int64 index,int64 text,int64 layout) -> float64 ;
+unsafe fn __listStorageCloneF(float64 value,int64 text,int64 layout) -> float64 ;
+/** 使用同一值键判等，计数不构造元素副本。 */
+inline unsafe fn __bootListCountF(int64 source,float64 value,int64 text,int64 layout) -> int64 {
+    unsafe {
+        int64 size=__listStorageLength(source); int64 i=0; int64 count=0;
+        while (i<size) { if (__listStorageEqualF(source,i,value,text,layout)!=0) { count=count+1; } i=i+1; }
+        return count;
+    }
+}
+/** lower_bound 保留相等元素的首个位置。 */
+inline unsafe fn __bootListBinarySearchF(int64 source,float64 value,int64 text,int64 layout) -> int64 {
+    unsafe {
+        int64 low=0; int64 high=__listStorageLength(source); int64 size=high;
+        while (low<high) { int64 middle=low+(high-low)/2;
+            if (__listStorageCompareF(source,middle,value,text,layout)<0) { low=middle+1; } else { high=middle; }
+        }
+        if (low==size) { return -1; }
+        if (__listStorageEqualF(source,low,value,text,layout)!=0) { return low; }
+        return -1;
+    }
+}
+/** 按原始顺序累加，保留浮点舍入次序。 */
+inline unsafe fn __bootListSumF(int64 source,int64 floating) -> float64 {
+    unsafe {
+        float64 total=0; int64 i=0; int64 size=__listStorageLength(source);
+        while (i<size) { total=total+__listStorageReadF(source,i,0,0); i=i+1; }
+        return total;
+    }
+}
+
+/** 只复制最终选中的值，等值时保留首个参数。 */
+inline unsafe fn __bootListMinF(int64 source,float64 first,int64 text,int64 layout) -> float64 {
+    unsafe {
+        int64 best=-1; int64 i=0; int64 size=__listStorageLength(source);
+        while (i<size) { int64 relation=0;
+            if (best<0) { relation=__listStorageCompareF(source,i,first,text,layout); }
+            else { relation=__listStorageCompareIndex(source,i,best); }
+            if (relation<0) { best=i; } i=i+1;
+        }
+        if (best<0) { return __listStorageCloneF(first,text,layout); }
+        return __listStorageReadF(source,best,text,layout);
+    }
+}
+
+/** 只复制最终选中的值，等值时保留首个参数。 */
+inline unsafe fn __bootListMaxF(int64 source,float64 first,int64 text,int64 layout) -> float64 {
+    unsafe {
+        int64 best=-1; int64 i=0; int64 size=__listStorageLength(source);
+        while (i<size) { int64 relation=0;
+            if (best<0) { relation=__listStorageCompareF(source,i,first,text,layout); }
+            else { relation=__listStorageCompareIndex(source,i,best); }
+            if (relation>0) { best=i; } i=i+1;
+        }
+        if (best<0) { return __listStorageCloneF(first,text,layout); }
+        return __listStorageReadF(source,best,text,layout);
+    }
+}
+
+/** 验证边界顺序后返回独立拥有值。 */
+inline unsafe fn __bootListClampF(int64 source,float64 value,int64 text,int64 layout) -> float64 {
+    unsafe {
+        if (__listStorageLength(source)!=2) { panic("std::core::algorithms::clamp 的边界胶水需要 low/high 两项"); }
+        if (__listStorageCompareIndex(source,1,0)<0) { panic("std::core::algorithms::clamp 要求 low <= high"); }
+        if (__listStorageCompareF(source,0,value,text,layout)>0) { return __listStorageReadF(source,0,text,layout); }
+        if (__listStorageCompareF(source,1,value,text,layout)<0) { return __listStorageReadF(source,1,text,layout); }
+        return __listStorageCloneF(value,text,layout);
+    }
+}
+
+/** 编译器按元素类型实例化后降低为单槽比较和交换。 */
+fn __algorithmCompareIndices<T>(List<T> source,int64 left,int64 right) -> int64 ;
+fn __algorithmSwap<T>(List<T> &mut values,int64 left,int64 right) ;
+
+/** 合并两段索引；比较只读取原值，相等时先取左段以保持稳定。 */
+fn __bootAlgorithmMerge<T>(List<T> source,int64 &const input,int64 &mut output,int64 count,int64 width) {
+    int64 left=0;
+    while (left<count) {
+        int64 middle=count; if (width<count-left) { middle=left+width; }
+        int64 end=count; if (width<count-middle) { end=middle+width; }
+        int64 first=left; int64 second=middle; int64 at=left;
+        while (first<middle && second<end) {
+            if (__algorithmCompareIndices<T>(source,input[second],input[first])<0) { output[at]=input[second]; second=second+1; }
+            else { output[at]=input[first]; first=first+1; }
+            at=at+1;
+        }
+        while (first<middle) { output[at]=input[first]; first=first+1; at=at+1; }
+        while (second<end) { output[at]=input[second]; second=second+1; at=at+1; }
+        left=end;
+    }
+}
+/** 按原位置到目标位置的置换交换槽位，不复制用户元素。 */
+fn __bootAlgorithmPermute<T>(List<T> &mut values,int64 &mut positions,int64 count) {
+    int64 i=0;
+    while (i<count) {
+        while (positions[i]!=i) {
+            int64 target=positions[i]; __algorithmSwap<T>(values,i,target);
+            int64 previous=positions[target]; positions[target]=positions[i]; positions[i]=previous;
+        }
+        i=i+1;
+    }
+}
+/** 稳定排序只复制一次输入值，辅助区仅存两组整数索引。 */
+fn __bootAlgorithmSort<T>(List<T> source) -> List<T> {
+    List<T> result=source; int64 size=result.len();
+    if (size<2) { return result; }
+    int64 order[]=new[size]; int64 scratch[]=new[size]; int64 i=0;
+    while (i<size) { order[i]=i; i=i+1; }
+    bool inScratch=false; int64 width=1;
+    while (width<size) {
+        if (inScratch) { __bootAlgorithmMerge<T>(result,&scratch[0],&order[0],size,width); }
+        else { __bootAlgorithmMerge<T>(result,&order[0],&scratch[0],size,width); }
+        inScratch=!inScratch; if (width>size/2) { break; } width=width*2;
+    }
+    i=0;
+    if (inScratch) {
+        while (i<size) { order[scratch[i]]=i; i=i+1; }
+        __bootAlgorithmPermute<T>(&result,&order[0],size);
+    }
+    else {
+        while (i<size) { scratch[order[i]]=i; i=i+1; }
+        __bootAlgorithmPermute<T>(&result,&scratch[0],size);
+    }
+    return result;
+}
+
+/* ==== 迭代器支持（已并入 core） ==== */
+
+/** @brief 有状态迭代器接口；每次 next 消费一个元素。 */
+trait IterNext<T> {
+    /**
+     * @brief next 迭代操作。
+     * @return 下一项；耗尽时返回 None。
+     */
+    fn next() -> Option<T> ;
+    /**
+     * @brief sizeHint 迭代操作。
+     * @return 操作结果。
+     */
+    fn sizeHint() -> (int64, Option<int64>) ;
+};
+
+/** @brief 持有惰性游标状态，按 Lepus 值语义复制时获得独立游标。 */
+struct Iter<T> {
+    Any state;
+    bool buffered;
+    Option<T> pending; } impl Iterator<T> for Iter<T>{}; impl Iter<T> {
+    /**
+     * @brief peek 迭代操作。
+     * @return 操作结果。
+     */
+    fn peek() -> Option<T> {
+        if (!self.buffered) {
+            IterNext<T> &mut cursor = self.state.getReference();
+            self.pending = cursor.next();
+            self.buffered = true;
+        }
+        return self.pending;
+    }
+    /**
+     * @brief next 迭代操作。
+     * @return 下一项；耗尽时返回 None。
+     */
+    fn next() -> Option<T> {
+        if (self.buffered) {
+            self.buffered = false;
+            Option<T> result = self.pending;
+            self.pending = Option<T>::None;
+            return result;
+        }
+        IterNext<T> &mut cursor = self.state.getReference();
+        return cursor.next();
+    }
+    /**
+     * @brief sizeHint 迭代操作。
+     * @return 操作结果。
+     */
+    fn sizeHint() -> (int64, Option<int64>) {
+        IterNext<T> &mut cursor = self.state.getReference();
+        let mut hint = cursor.sizeHint();
+        if (!self.buffered || self.pending.isNone()) {
+            return hint;
+        }
+        Option<int64> upper = hint[1];
+        if (upper.isValue()) {
+            if (upper.unwrap() == 9223372036854775807) {
+                upper = Option<int64>::None;
+            }
+            else {
+                upper = Option<int64>::Value(upper.unwrap() + 1);
+            }
+        }
+        int64 lower = hint[0];
+        if (lower < 9223372036854775807) {
+            lower = lower + 1;
+        }
+        return (lower, upper);
+    }
+    /**
+     * @brief iterator 迭代操作。
+     * @param index 从零开始的下标。
+     * @return 下一项；耗尽时返回 None。
+     */
+    fn iterator(int64 index) -> Option<T> {
+        return self.next();
+    }
+    /**
+     * @brief count 迭代操作。
+     * @return 操作结果。
+     */
+    fn count() -> int64 {
+        int64 result = 0;
+        while (true) {
+            Option<T> item = self.next();
+            if (item.isNone()) {
+                return result;
+            }
+            result = result + 1;
+        }
+        panic("迭代器消费循环意外结束");
+    }
+    /**
+     * @brief nth 迭代操作。
+     * @param index 从零开始的下标。
+     * @return 操作结果。
+     */
+    fn nth(int64 index) -> Option<T> {
+        assert(index >= 0, "nth 下标不能为负数");
+        for (int64 i = 0; i < index; i = i + 1) {
+
+            Option<T> item = self.next();
+            if (item.isNone()) {
+                return Option<T>::None;
+            }
+
+        }
+        return self.next();
+    }
+    /**
+     * @brief last 迭代操作。
+     * @return 操作结果。
+     */
+    fn last() -> Option<T> {
+        Option<T> result = Option<T>::None;
+        while (true) {
+            Option<T> item = self.next();
+            if (item.isNone()) {
+                return result;
+            }
+            result = item;
+        }
+        panic("迭代器消费循环意外结束");
+    }
+    /**
+     * @brief all 迭代操作。
+     * @param predicate 元素筛选条件。
+     * @return 操作结果。
+     */
+    fn all(bool fn(T) predicate) -> bool {
+        while (true) {
+            Option<T> item = self.next();
+            if (item.isNone()) {
+                return true;
+            }
+            if (!predicate(item.unwrap())) {
+                return false;
+            }
+        }
+        panic("迭代器消费循环意外结束");
+    }
+    /**
+     * @brief any 迭代操作。
+     * @param predicate 元素筛选条件。
+     * @return 操作结果。
+     */
+    fn any(bool fn(T) predicate) -> bool {
+        while (true) {
+            Option<T> item = self.next();
+            if (item.isNone()) {
+                return false;
+            }
+            if (predicate(item.unwrap())) {
+                return true;
+            }
+        }
+        panic("迭代器消费循环意外结束");
+    }
+    /**
+     * @brief find 迭代操作。
+     * @param predicate 元素筛选条件。
+     * @return 操作结果。
+     */
+    fn find(bool fn(T) predicate) -> Option<T> {
+        while (true) {
+            Option<T> item = self.next();
+            if (item.isNone()) {
+                return Option<T>::None;
+            }
+            if (predicate(item.unwrap())) {
+                return item;
+            }
+        }
+        panic("迭代器消费循环意外结束");
+    }
+    /**
+     * @brief forEach 迭代操作。
+     * @param action 元素处理函数。
+     * @return 无返回值。
+     */
+    fn forEach(void fn(T) action) {
+        while (true) {
+            Option<T> item = self.next();
+            if (item.isNone()) {
+                return;
+            }
+          /**
+           * @brief action 迭代操作。
+           * @return 操作结果。
+           */
+            action(item.unwrap());
+        }
+        panic("迭代器消费循环意外结束");
+    }
+};
+
+
+/**
+ * @brief 将实现 IterNext 的值装入独立游标。
+ * @param state 初始状态值。
+ * @return 操作结果。
+ */
+fn fromState<T,S>(S state) -> Iter<T> {
+    Iter<T> result;
+    result.state = __iterBox<S>(state);
+    return result;
+}
+
+/** @brief 将语言 Iterator 值保存为独立的惰性游标。 */
+struct IteratorValueState<T,S : Iterator<T>> {
+    S source;
+    int64 position; }; impl IterNext<T> for IteratorValueState<T,S>{}; impl IteratorValueState<T, S> {
+    /**
+     * @brief 从语言迭代协议读取下一项。
+     * @return 本次元素，或表示迭代结束的 None。
+     */
+    fn next() -> Option<T> {
+        Option<T> result = self.source.iterator(self.position);
+        if (self.position < 9223372036854775807) {
+            self.position = self.position + 1;
+        }
+        return result;
+    }
+    /**
+     * @brief 提供未知长度的剩余项估计。
+     * @return 下界为零，上界未知。
+     */
+    fn sizeHint() -> (int64, Option<int64>) {
+        return (0, Option<int64>::None);
+    }
+};
+
+/**
+ * @brief 复制语言迭代器值，建立可组合的独立游标。
+ * @param source 实现 Iterator<T> 的来源值。
+ * @return 拥有来源副本的惰性迭代器。
+ */
+fn fromIterator<T,S : Iterator<T>>(S source) -> Iter<T> {
+    IteratorValueState<T,S> state;
+    state.source = source;
+    state.position = 0;
+    return fromState<T,IteratorValueState<T,S>>(state);
+}
+
+/** @brief 列表值迭代状态，保留未消费的元素。 */
+struct IterListState<T> {
+    List<T> values;
+    int64 position; } impl IterNext<T> for IterListState<T>{}; impl IterListState<T> {
+    /**
+     * @brief next 迭代操作。
+     * @return 下一项；耗尽时返回 None。
+     */
+    fn next() -> Option<T> {
+        if (self.position >= self.values.len()) {
+            return Option<T>::None;
+        }
+        T value = self.values[self.position];
+        self.position = self.position + 1;
+        return Option<T>::Value(value);
+    }
+    /**
+     * @brief sizeHint 迭代操作。
+     * @return 操作结果。
+     */
+    fn sizeHint() -> (int64, Option<int64>) {
+        int64 remaining = self.values.len() - self.position;
+        return (remaining, Option<int64>::Value(remaining));
+    }
+};
+
+
+/**
+ * @brief 从列表创建独立值迭代器。
+ * @param values 操作参数。
+ * @return 操作结果。
+ */
+fn fromList<T>(List<T> values) -> Iter<T> {
+    IterListState<T> state;
+    state.values = values;
+    return fromState<T,IterListState<T> >(state);
+}
+
+/** @brief 创建半开整数区间的惰性迭代器。 */
+struct IterRangeState {
+    int64 current;
+    int64 stop;
+    int64 step;
+    bool done; } impl IterNext<int64> for IterRangeState {}; impl IterRangeState {
+    /**
+     * @brief next 迭代操作。
+     * @return 下一项；耗尽时返回 None。
+     */
+    fn next() -> Option<int64> {
+        if (self.done || (self.step > 0 && self.current >= self.stop) || (self.step < 0 && self.current <= self.stop)) {
+            return Option<int64>::None;
+        }
+        int64 value = self.current;
+        if ((self.step > 0 && value > 9223372036854775807 - self.step) ||             (self.step < 0 && value < (-(int64)9223372036854775807 - (int64)1) - self.step)) {
+            self.done = true;
+        }
+        else {
+            self.current = value + self.step;
+        }
+        return Option<int64>::Value(value);
+    }
+    /**
+     * @brief sizeHint 迭代操作。
+     * @return 操作结果。
+     */
+    fn sizeHint() -> (int64, Option<int64>) {
+        if (self.done || (self.step > 0 && self.current >= self.stop) ||             (self.step < 0 && self.current <= self.stop)) {
+            return (0, Option<int64>::Value(0));
+        }
+        int64 distance = 0;
+        int64 stride = self.step;
+        if (self.step > 0) {
+            if (self.current < 0 && self.stop >= 0 && self.stop > (int64)9223372036854775807 + self.current) {
+                return (0, Option<int64>::None);
+            }
+            distance = self.stop - self.current;
+        }
+        else {
+            if (self.stop < 0 && self.current >= 0 && self.current > (int64)9223372036854775807 + self.stop) {
+                return (0, Option<int64>::None);
+            }
+            if (self.step == -(int64)9223372036854775807 - (int64)1) {
+                return (0, Option<int64>::None);
+            }
+            distance = self.current - self.stop;
+            stride = 0 - self.step;
+        }
+        int64 remaining = (distance - 1) / stride + 1;
+        return (remaining, Option<int64>::Value(remaining));
+    }
+};
+
+/**
+ * @brief 按起止值和步长建立惰性整数迭代器。
+ * @param start 区间起点。
+ * @param stop 区间终点，不包含。
+ * @param step 步长。
+ * @return 操作结果。
+ */
+fn intIter(int64 start, int64 stop, int64 step) -> Iter<int64> {
+    assert(step != 0, "迭代器区间步长不能为零");
+    IterRangeState state;
+    state.current = start;
+    state.stop = stop;
+    state.step = step;
+    return fromState<int64,IterRangeState>(state);
+}
+
+/**
+ * @brief 按起止值和步长建立惰性整数迭代器。
+ * @param start 区间起点。
+ * @param stop 区间终点，不包含。
+ * @return 操作结果。
+ */
+fn intIter(int64 start, int64 stop) -> Iter<int64> {
+    return intIter(start, stop, 1);
+}
+
+/** @brief IterMapState 的惰性状态，仅在 next 时执行回调或消费来源。 */
+struct IterMapState<T,U> {
+    Iter<T> source;
+    U fn(T) callback; } impl IterNext<U> for IterMapState<T, U>{}; impl IterMapState<T, U> {
+    /**
+     * @brief next 迭代操作。
+     * @return 下一项；耗尽时返回 None。
+     */
+    fn next() -> Option<U> {
+        Option<T> item = self.source.next();
+        if (item.isNone()) {
+            return Option<U>::None;
+        }
+        return Option<U>::Value(self.callback(item.unwrap()));
+    }
+    /**
+     * @brief sizeHint 迭代操作。
+     * @return 操作结果。
+     */
+    fn sizeHint() -> (int64, Option<int64>) {
+        return self.source.sizeHint();
+    }
+};
+
+
+/**
+ * @brief map 迭代操作，保持 Lepus 值复制和作用域清理。
+ * @param source 来源游标、容器或连续存储。
+ * @param callback 处理元素或累加状态的函数。
+ * @return 操作结果。
+ */
+fn map<T,U>(Iter<T> source, U fn(T) callback) -> Iter<U> {
+    IterMapState<T,U> stage;
+    stage.source = source;
+    stage.callback = callback;
+    return fromState<U,IterMapState<T,U> >(stage);
+}
+
+/** @brief IterFilterState 的惰性状态，仅在 next 时执行回调或消费来源。 */
+struct IterFilterState<T> {
+    Iter<T> source;
+    bool fn(T) predicate; } impl IterNext<T> for IterFilterState<T>{}; impl IterFilterState<T> {
+    /**
+     * @brief next 迭代操作。
+     * @return 下一项；耗尽时返回 None。
+     */
+    fn next() -> Option<T> {
+        while (true) {
+            Option<T> item = self.source.next();
+            if (item.isNone()) {
+                return item;
+            }
+            if (self.predicate(item.unwrap())) {
+                return item;
+            }
+        }
+        panic("迭代器消费循环意外结束");
+    }
+    /**
+     * @brief sizeHint 迭代操作。
+     * @return 操作结果。
+     */
+    fn sizeHint() -> (int64, Option<int64>) {
+        let mut hint = self.source.sizeHint();
+        return (0, hint[1]);
+    }
+};
+
+
+/**
+ * @brief filter 迭代操作，保持 Lepus 值复制和作用域清理。
+ * @param source 来源游标、容器或连续存储。
+ * @param predicate 元素筛选条件。
+ * @return 操作结果。
+ */
+fn filter<T>(Iter<T> source, bool fn(T) predicate) -> Iter<T> {
+    IterFilterState<T> stage;
+    stage.source = source;
+    stage.predicate = predicate;
+    return fromState<T,IterFilterState<T> >(stage);
+}
+
+/** @brief IterFilterMapState 的惰性状态，仅在 next 时执行回调或消费来源。 */
+struct IterFilterMapState<T,U> {
+    Iter<T> source;
+    Option<U> fn(T) callback; } impl IterNext<U> for IterFilterMapState<T, U>{}; impl IterFilterMapState<T, U> {
+    /**
+     * @brief next 迭代操作。
+     * @return 下一项；耗尽时返回 None。
+     */
+    fn next() -> Option<U> {
+        while (true) {
+            Option<T> item = self.source.next();
+            if (item.isNone()) {
+                return Option<U>::None;
+            }
+            Option<U> result = self.callback(item.unwrap());
+            if (result.isValue()) {
+                return result;
+            }
+        }
+        panic("迭代器消费循环意外结束");
+    }
+    /**
+     * @brief sizeHint 迭代操作。
+     * @return 操作结果。
+     */
+    fn sizeHint() -> (int64, Option<int64>) {
+        let mut hint = self.source.sizeHint();
+        return (0, hint[1]);
+    }
+};
+
+
+/**
+ * @brief filterMap 迭代操作，保持 Lepus 值复制和作用域清理。
+ * @param source 来源游标、容器或连续存储。
+ * @param callback 处理元素或累加状态的函数。
+ * @return 操作结果。
+ */
+fn filterMap<T,U>(Iter<T> source, Option<U> fn(T) callback) -> Iter<U> {
+    IterFilterMapState<T,U> stage;
+    stage.source = source;
+    stage.callback = callback;
+    return fromState<U,IterFilterMapState<T,U> >(stage);
+}
+
+/** @brief IterMapWhileState 的惰性状态，仅在 next 时执行回调或消费来源。 */
+struct IterMapWhileState<T,U> {
+    Iter<T> source;
+    bool done;
+    Option<U> fn(T) callback; } impl IterNext<U> for IterMapWhileState<T, U>{}; impl IterMapWhileState<T, U> {
+    /**
+     * @brief next 迭代操作。
+     * @return 下一项；耗尽时返回 None。
+     */
+    fn next() -> Option<U> {
+        if (self.done) {
+            return Option<U>::None;
+        }
+        Option<T> item = self.source.next();
+        if (item.isNone()) {
+            self.done = true;
+            return Option<U>::None;
+        }
+        Option<U> result = self.callback(item.unwrap());
+        if (result.isNone()) {
+            self.done = true;
+        }
+        return result;
+    }
+    /**
+     * @brief sizeHint 迭代操作。
+     * @return 操作结果。
+     */
+    fn sizeHint() -> (int64, Option<int64>) {
+        let mut hint = self.source.sizeHint();
+        return (0, hint[1]);
+    }
+};
+
+
+/**
+ * @brief mapWhile 迭代操作，保持 Lepus 值复制和作用域清理。
+ * @param source 来源游标、容器或连续存储。
+ * @param callback 处理元素或累加状态的函数。
+ * @return 操作结果。
+ */
+fn mapWhile<T,U>(Iter<T> source, Option<U> fn(T) callback) -> Iter<U> {
+    IterMapWhileState<T,U> stage;
+    stage.source = source;
+    stage.callback = callback;
+    return fromState<U,IterMapWhileState<T,U> >(stage);
+}
+
+/** @brief IterTakeWhileState 的惰性状态，仅在 next 时执行回调或消费来源。 */
+struct IterTakeWhileState<T> {
+    Iter<T> source;
+    bool done;
+    bool fn(T) predicate; } impl IterNext<T> for IterTakeWhileState<T>{}; impl IterTakeWhileState<T> {
+    /**
+     * @brief next 迭代操作。
+     * @return 下一项；耗尽时返回 None。
+     */
+    fn next() -> Option<T> {
+        if (self.done) {
+            return Option<T>::None;
+        }
+        Option<T> item = self.source.next();
+        if (item.isNone()) {
+            self.done = true;
+            return item;
+        }
+        if (!self.predicate(item.unwrap())) {
+            self.done = true;
+            return Option<T>::None;
+        }
+        return item;
+    }
+    /**
+     * @brief sizeHint 迭代操作。
+     * @return 操作结果。
+     */
+    fn sizeHint() -> (int64, Option<int64>) {
+        let mut hint = self.source.sizeHint();
+        return (0, hint[1]);
+    }
+};
+
+
+/**
+ * @brief takeWhile 迭代操作，保持 Lepus 值复制和作用域清理。
+ * @param source 来源游标、容器或连续存储。
+ * @param predicate 元素筛选条件。
+ * @return 操作结果。
+ */
+fn takeWhile<T>(Iter<T> source, bool fn(T) predicate) -> Iter<T> {
+    IterTakeWhileState<T> stage;
+    stage.source = source;
+    stage.predicate = predicate;
+    return fromState<T,IterTakeWhileState<T> >(stage);
+}
+
+/** @brief IterSkipWhileState 的惰性状态，仅在 next 时执行回调或消费来源。 */
+struct IterSkipWhileState<T> {
+    Iter<T> source;
+    bool skipping;
+    bool fn(T) predicate; } impl IterNext<T> for IterSkipWhileState<T>{}; impl IterSkipWhileState<T> {
+    /**
+     * @brief next 迭代操作。
+     * @return 下一项；耗尽时返回 None。
+     */
+    fn next() -> Option<T> {
+        while (true) {
+            Option<T> item = self.source.next();
+            if (item.isNone()) {
+                return item;
+            }
+            if (!self.skipping || !self.predicate(item.unwrap())) {
+                self.skipping = false;
+                return item;
+            }
+        }
+        panic("迭代器消费循环意外结束");
+    }
+    /**
+     * @brief sizeHint 迭代操作。
+     * @return 操作结果。
+     */
+    fn sizeHint() -> (int64, Option<int64>) {
+        let mut hint = self.source.sizeHint();
+        return (0, hint[1]);
+    }
+};
+
+
+/**
+ * @brief skipWhile 迭代操作，保持 Lepus 值复制和作用域清理。
+ * @param source 来源游标、容器或连续存储。
+ * @param predicate 元素筛选条件。
+ * @return 操作结果。
+ */
+fn skipWhile<T>(Iter<T> source, bool fn(T) predicate) -> Iter<T> {
+    IterSkipWhileState<T> stage;
+    stage.source = source;
+    stage.predicate = predicate;
+    stage.skipping = true;
+    return fromState<T,IterSkipWhileState<T> >(stage);
+}
+
+/** @brief IterTakeState 的惰性状态，仅在 next 时执行回调或消费来源。 */
+struct IterTakeState<T> {
+    Iter<T> source;
+    int64 remaining; } impl IterNext<T> for IterTakeState<T>{}; impl IterTakeState<T> {
+    /**
+     * @brief next 迭代操作。
+     * @return 下一项；耗尽时返回 None。
+     */
+    fn next() -> Option<T> {
+        if (self.remaining <= 0) {
+            return Option<T>::None;
+        }
+        self.remaining = self.remaining - 1;
+        return self.source.next();
+    }
+    /**
+     * @brief sizeHint 迭代操作。
+     * @return 操作结果。
+     */
+    fn sizeHint() -> (int64, Option<int64>) {
+        let mut hint = self.source.sizeHint();
+        int64 lower = hint[0];
+        if (lower > self.remaining) {
+            lower = self.remaining;
+        }
+        int64 upper = self.remaining;
+        if ((hint[1]).isValue() && (hint[1]).unwrap() < upper) {
+            upper = (hint[1]).unwrap();
+        }
+        return (lower, Option<int64>::Value(upper));
+    }
+};
+
+
+/**
+ * @brief take 迭代操作，保持 Lepus 值复制和作用域清理。
+ * @param source 来源游标、容器或连续存储。
+ * @param amount 元素数量，不能为负数。
+ * @return 操作结果。
+ */
+fn take<T>(Iter<T> source, int64 amount) -> Iter<T> {
+    IterTakeState<T> stage;
+    assert(amount >= 0, "take 数量不能为负数");
+    stage.source = source;
+    stage.remaining = amount;
+    return fromState<T,IterTakeState<T> >(stage);
+}
+
+/** @brief IterSkipState 的惰性状态，仅在 next 时执行回调或消费来源。 */
+struct IterSkipState<T> {
+    Iter<T> source;
+    int64 remaining; } impl IterNext<T> for IterSkipState<T>{}; impl IterSkipState<T> {
+    /**
+     * @brief next 迭代操作。
+     * @return 下一项；耗尽时返回 None。
+     */
+    fn next() -> Option<T> {
+        while (self.remaining > 0) {
+            self.remaining = self.remaining - 1;
+            Option<T> item = self.source.next();
+            if (item.isNone()) {
+                self.remaining = 0;
+                return item;
+            }
+        }
+        return self.source.next();
+    }
+    /**
+     * @brief sizeHint 迭代操作。
+     * @return 操作结果。
+     */
+    fn sizeHint() -> (int64, Option<int64>) {
+        let mut hint = self.source.sizeHint();
+        int64 lower = hint[0] - self.remaining;
+        if (lower < 0) {
+            lower = 0;
+        }
+        Option<int64> upper = hint[1];
+        if (upper.isValue()) {
+            int64 value = upper.unwrap() - self.remaining;
+            if (value < 0) {
+                value = 0;
+            }
+            upper = Option<int64>::Value(value);
+        }
+        return (lower, upper);
+    }
+};
+
+
+/**
+ * @brief skip 迭代操作，保持 Lepus 值复制和作用域清理。
+ * @param source 来源游标、容器或连续存储。
+ * @param amount 元素数量，不能为负数。
+ * @return 操作结果。
+ */
+fn skip<T>(Iter<T> source, int64 amount) -> Iter<T> {
+    IterSkipState<T> stage;
+    assert(amount >= 0, "skip 数量不能为负数");
+    stage.source = source;
+    stage.remaining = amount;
+    return fromState<T,IterSkipState<T> >(stage);
+}
+
+/** @brief IterChainState 的惰性状态，仅在 next 时执行回调或消费来源。 */
+struct IterChainState<T> {
+    Iter<T> left;
+    Iter<T> right;
+    bool switched; } impl IterNext<T> for IterChainState<T>{}; impl IterChainState<T> {
+    /**
+     * @brief next 迭代操作。
+     * @return 下一项；耗尽时返回 None。
+     */
+    fn next() -> Option<T> {
+        if (!self.switched) {
+            Option<T> item = self.left.next();
+            if (item.isValue()) {
+                return item;
+            }
+            self.switched = true;
+        }
+        return self.right.next();
+    }
+    /**
+     * @brief sizeHint 迭代操作。
+     * @return 操作结果。
+     */
+    fn sizeHint() -> (int64, Option<int64>) {
+        return (0, Option<int64>::None);
+    }
+};
+
+
+/**
+ * @brief chain 迭代操作，保持 Lepus 值复制和作用域清理。
+ * @param left 左侧来源。
+ * @param right 右侧来源。
+ * @return 操作结果。
+ */
+fn chain<T>(Iter<T> left, Iter<T> right) -> Iter<T> {
+    IterChainState<T> stage;
+    stage.left = left;
+    stage.right = right;
+    return fromState<T,IterChainState<T> >(stage);
+}
+
+/** @brief IterZipState 的惰性状态，仅在 next 时执行回调或消费来源。 */
+struct IterZipState<T,U> {
+    Iter<T> left;
+    Iter<U> right; } impl IterNext<(T,U)> for IterZipState<T, U>{}; impl IterZipState<T, U> {
+    /**
+     * @brief next 迭代操作。
+     * @return 下一项；耗尽时返回 None。
+     */
+    fn next() -> Option<(T,U)> {
+        Option<T> left = self.left.next();
+        if (left.isNone()) {
+            return Option<(T,U)>::None;
+        }
+        Option<U> right = self.right.next();
+        if (right.isNone()) {
+            return Option<(T,U)>::None;
+        }
+        return Option<(T,U)>::Value((left.unwrap(), right.unwrap()));
+    }
+    /**
+     * @brief sizeHint 迭代操作。
+     * @return 操作结果。
+     */
+    fn sizeHint() -> (int64, Option<int64>) {
+        return (0, Option<int64>::None);
+    }
+};
+
+
+/**
+ * @brief zip 迭代操作，保持 Lepus 值复制和作用域清理。
+ * @param left 左侧来源。
+ * @param right 右侧来源。
+ * @return 操作结果。
+ */
+fn zip<T,U>(Iter<T> left, Iter<U> right) -> Iter<(T,U)> {
+    IterZipState<T,U> stage;
+    stage.left = left;
+    stage.right = right;
+    return fromState<(T,U),IterZipState<T,U> >(stage);
+}
+
+/** @brief IterEnumerateState 的惰性状态，仅在 next 时执行回调或消费来源。 */
+struct IterEnumerateState<T> {
+    Iter<T> source;
+    int64 index; } impl IterNext<(int64,T)> for IterEnumerateState<T>{}; impl IterEnumerateState<T> {
+    /**
+     * @brief next 迭代操作。
+     * @return 下一项；耗尽时返回 None。
+     */
+    fn next() -> Option<(int64,T)> {
+        Option<T> item = self.source.next();
+        if (item.isNone()) {
+            return Option<(int64,T)>::None;
+        }
+        int64 index = self.index;
+        self.index = self.index + 1;
+        return Option<(int64,T)>::Value((index, item.unwrap()));
+    }
+    /**
+     * @brief sizeHint 迭代操作。
+     * @return 操作结果。
+     */
+    fn sizeHint() -> (int64, Option<int64>) {
+        return self.source.sizeHint();
+    }
+};
+
+
+/**
+ * @brief enumerate 迭代操作，保持 Lepus 值复制和作用域清理。
+ * @param source 来源游标、容器或连续存储。
+ * @return 操作结果。
+ */
+fn enumerate<T>(Iter<T> source) -> Iter<(int64,T)> {
+    IterEnumerateState<T> stage;
+    stage.source = source;
+    return fromState<(int64,T),IterEnumerateState<T> >(stage);
+}
+
+/** @brief IterStepState 的惰性状态，仅在 next 时执行回调或消费来源。 */
+struct IterStepState<T> {
+    Iter<T> source;
+    int64 step;
+    bool started; } impl IterNext<T> for IterStepState<T>{}; impl IterStepState<T> {
+    /**
+     * @brief next 迭代操作。
+     * @return 下一项；耗尽时返回 None。
+     */
+    fn next() -> Option<T> {
+        if (!self.started) {
+            self.started = true;
+            return self.source.next();
+        }
+        return self.source.nth(self.step - 1);
+    }
+    /**
+     * @brief sizeHint 迭代操作。
+     * @return 操作结果。
+     */
+    fn sizeHint() -> (int64, Option<int64>) {
+        return (0, Option<int64>::None);
+    }
+};
+
+
+/**
+ * @brief stepBy 迭代操作，保持 Lepus 值复制和作用域清理。
+ * @param source 来源游标、容器或连续存储。
+ * @param step 步长。
+ * @return 操作结果。
+ */
+fn stepBy<T>(Iter<T> source, int64 step) -> Iter<T> {
+    IterStepState<T> stage;
+    assert(step > 0, "stepBy 步长必须大于零");
+    stage.source = source;
+    stage.step = step;
+    return fromState<T,IterStepState<T> >(stage);
+}
+
+/** @brief IterFuseState 的惰性状态，仅在 next 时执行回调或消费来源。 */
+struct IterFuseState<T> {
+    Iter<T> source;
+    bool done; } impl IterNext<T> for IterFuseState<T>{}; impl IterFuseState<T> {
+    /**
+     * @brief next 迭代操作。
+     * @return 下一项；耗尽时返回 None。
+     */
+    fn next() -> Option<T> {
+        if (self.done) {
+            return Option<T>::None;
+        }
+        Option<T> item = self.source.next();
+        if (item.isNone()) {
+            self.done = true;
+        }
+        return item;
+    }
+    /**
+     * @brief sizeHint 迭代操作。
+     * @return 操作结果。
+     */
+    fn sizeHint() -> (int64, Option<int64>) {
+        if (self.done) {
+            return (0, Option<int64>::Value(0));
+        }
+        return self.source.sizeHint();
+    }
+};
+
+
+/**
+ * @brief fuse 迭代操作，保持 Lepus 值复制和作用域清理。
+ * @param source 来源游标、容器或连续存储。
+ * @return 操作结果。
+ */
+fn fuse<T>(Iter<T> source) -> Iter<T> {
+    IterFuseState<T> stage;
+    stage.source = source;
+    return fromState<T,IterFuseState<T> >(stage);
+}
+
+/** @brief IterInspectState 的惰性状态，仅在 next 时执行回调或消费来源。 */
+struct IterInspectState<T> {
+    Iter<T> source;
+    void fn(T) action; } impl IterNext<T> for IterInspectState<T>{}; impl IterInspectState<T> {
+    /**
+     * @brief next 迭代操作。
+     * @return 下一项；耗尽时返回 None。
+     */
+    fn next() -> Option<T> {
+        Option<T> item = self.source.next();
+        if (item.isValue()) {
+            self.action(item.unwrap());
+        }
+        return item;
+    }
+    /**
+     * @brief sizeHint 迭代操作。
+     * @return 操作结果。
+     */
+    fn sizeHint() -> (int64, Option<int64>) {
+        return self.source.sizeHint();
+    }
+};
+
+
+/**
+ * @brief inspect 迭代操作，保持 Lepus 值复制和作用域清理。
+ * @param source 来源游标、容器或连续存储。
+ * @param action 元素处理函数。
+ * @return 操作结果。
+ */
+fn inspect<T>(Iter<T> source, void fn(T) action) -> Iter<T> {
+    IterInspectState<T> stage;
+    stage.source = source;
+    stage.action = action;
+    return fromState<T,IterInspectState<T> >(stage);
+}
+
+/** @brief IterCycleState 的惰性状态，仅在 next 时执行回调或消费来源。 */
+struct IterCycleState<T> {
+    Iter<T> initial;
+    Iter<T> current;
+    bool empty; } impl IterNext<T> for IterCycleState<T>{}; impl IterCycleState<T> {
+    /**
+     * @brief next 迭代操作。
+     * @return 下一项；耗尽时返回 None。
+     */
+    fn next() -> Option<T> {
+        if (self.empty) {
+            return Option<T>::None;
+        }
+        Option<T> item = self.current.next();
+        if (item.isValue()) {
+            return item;
+        }
+        self.current = self.initial;
+        Option<T> restarted = self.current.next();
+        if (restarted.isNone()) {
+            self.empty = true;
+        }
+        return restarted;
+    }
+    /**
+     * @brief sizeHint 迭代操作。
+     * @return 操作结果。
+     */
+    fn sizeHint() -> (int64, Option<int64>) {
+        return (0, Option<int64>::None);
+    }
+};
+
+
+/**
+ * @brief cycle 迭代操作，保持 Lepus 值复制和作用域清理。
+ * @param source 来源游标、容器或连续存储。
+ * @return 操作结果。
+ */
+fn cycle<T>(Iter<T> source) -> Iter<T> {
+    IterCycleState<T> stage;
+    stage.initial = source;
+    stage.current = source;
+    return fromState<T,IterCycleState<T> >(stage);
+}
+
+/** @brief IterScanState 的惰性状态，仅在 next 时执行回调或消费来源。 */
+struct IterScanState<T,A,U> {
+    Iter<T> source;
+    A accumulator;
+    Option<U> fn(A &mut, T) callback; } impl IterNext<U> for IterScanState<T, A, U>{}; impl IterScanState<T, A, U> {
+    /**
+     * @brief next 迭代操作。
+     * @return 下一项；耗尽时返回 None。
+     */
+    fn next() -> Option<U> {
+        Option<T> item = self.source.next();
+        if (item.isNone()) {
+            return Option<U>::None;
+        }
+        return self.callback(&self.accumulator, item.unwrap());
+    }
+    /**
+     * @brief sizeHint 迭代操作。
+     * @return 操作结果。
+     */
+    fn sizeHint() -> (int64, Option<int64>) {
+        let hint = self.source.sizeHint();
+        return (0, hint[1]);
+    }
+};
+
+
+/**
+ * @brief scan 迭代操作，保持 Lepus 值复制和作用域清理。
+ * @param source 来源游标、容器或连续存储。
+ * @param initial 初始值或累加状态。
+ * @param callback 处理元素或累加状态的函数。
+ * @return 操作结果。
+ */
+fn scan<T,A,U>(Iter<T> source, A initial, Option<U> fn(A &mut, T) callback) -> Iter<U> {
+    IterScanState<T,A,U> stage;
+    stage.source = source;
+    stage.accumulator = initial;
+    stage.callback = callback;
+    return fromState<U,IterScanState<T,A,U> >(stage);
+}
+
+
+/**
+ * @brief collect 迭代操作，保持 Lepus 值复制和作用域清理。
+ * @param source 来源游标、容器或连续存储。
+ * @return 操作结果。
+ */
+fn collect<T>(Iter<T> source) -> List<T> {
+    List<T> result;
+    while (true) {
+        Option<T> item = source.next();
+        if (item.isNone()) {
+            return result;
+        }
+        result.push(item.unwrap());
+    }
+    panic("迭代器消费循环意外结束");
+}
+
+
+/**
+ * @brief fold 迭代操作，保持 Lepus 值复制和作用域清理。
+ * @param source 来源游标、容器或连续存储。
+ * @param initial 初始值或累加状态。
+ * @param callback 处理元素或累加状态的函数。
+ * @return 操作结果。
+ */
+fn fold<T,A>(Iter<T> source, A initial, A fn(A, T) callback) -> A {
+    A result = initial;
+    while (true) {
+        Option<T> item = source.next();
+        if (item.isNone()) {
+            return result;
+        }
+        result = callback(result, item.unwrap());
+    }
+    panic("迭代器消费循环意外结束");
+}
+
+
+/**
+ * @brief tryFold 迭代操作，保持 Lepus 值复制和作用域清理。
+ * @param source 来源游标、容器或连续存储。
+ * @param initial 初始值或累加状态。
+ * @param callback 处理元素或累加状态的函数。
+ * @return 操作结果。
+ */
+fn tryFold<T,A,E>(Iter<T> source, A initial, Result<A,E> fn(A, T) callback) -> Result<A,E> {
+    A result = initial;
+    while (true) {
+        Option<T> item = source.next();
+        if (item.isNone()) {
+            return Result<A,E>::Ok(result);
+        }
+        Result<A,E> next = callback(result, item.unwrap());
+        if (next.isErr()) {
+            return next;
+        }
+        result = next.unwrap();
+    }
+    panic("迭代器消费循环意外结束");
+}
+
+
+/**
+ * @brief findMap 迭代操作，保持 Lepus 值复制和作用域清理。
+ * @param source 来源游标、容器或连续存储。
+ * @param callback 处理元素或累加状态的函数。
+ * @return 操作结果。
+ */
+fn findMap<T,U>(Iter<T> source, Option<U> fn(T) callback) -> Option<U> {
+    while (true) {
+        Option<T> item = source.next();
+        if (item.isNone()) {
+            return Option<U>::None;
+        }
+        Option<U> result = callback(item.unwrap());
+        if (result.isValue()) {
+            return result;
+        }
+    }
+    panic("迭代器消费循环意外结束");
+}
+
+
+/**
+ * @brief sameItems 迭代操作，保持 Lepus 值复制和作用域清理。
+ * @param left 左侧来源。
+ * @param right 右侧来源。
+ * @return 操作结果。
+ */
+fn sameItems<T>(Iter<T> left, Iter<T> right) -> bool {
+    while (true) {
+        Option<T> a = left.next();
+        Option<T> b = right.next();
+        if (a.isNone() || b.isNone()) {
+            return a.isNone() && b.isNone();
+        }
+        if (!(a.unwrap() == b.unwrap())) {
+            return false;
+        }
+    }
+    panic("迭代器消费循环意外结束");
+}
+
+
+/** @brief 缓存有限来源，保留来源状态以延长元素引用的有效期。 */
+struct IterBufferState<T> {
+    List<T> values;
+    Any anchor;
+    int64 position; } impl IterNext<T> for IterBufferState<T>{}; impl IterBufferState<T> {
+    /** @brief 读取下一项。 @return 下一项，耗尽返回 None。 */
+    fn next() -> Option<T> {
+        if (self.position >= self.values.len()) { return Option<T>::None; }
+        T value = self.values[self.position]; self.position = self.position + 1;
+        return Option<T>::Value(value);
+    }
+    /** @brief 返回剩余数量。 @return 相等的下界与上界。 */
+    fn sizeHint() -> (int64,Option<int64>) {
+        int64 remaining = self.values.len() - self.position;
+        return (remaining,Option<int64>::Value(remaining));
+    }
+};
+
+/**
+ * @brief rev 迭代操作，保持 Lepus 值复制和作用域清理。
+ * @param source 来源游标、容器或连续存储。
+ * @return 操作结果。
+ */
+fn rev<T>(Iter<T> source) -> Iter<T> {
+    List<T> values = collect<T>(source);
+    IterBufferState<T> state;
+    state.anchor = source.state;
+    for (int64 i = values.len(); i > 0; i = i - 1) {
+
+        state.values.push(values[i - 1]);
+
+    }
+    return fromState<T,IterBufferState<T> >(state);
+}
+
+
+/**
+ * @brief peekingTakeWhile 迭代操作，保持 Lepus 值复制和作用域清理。
+ * @param source 来源游标、容器或连续存储。
+ * @param predicate 元素筛选条件。
+ * @return 操作结果。
+ */
+fn peekingTakeWhile<T>(Iter<T> source, bool fn(T) predicate) -> (Iter<T>,Iter<T>) {
+    List<T> first;
+    while (true) {
+        Option<T> item = source.peek();
+        if (item.isNone() || !predicate(item.unwrap())) {
+            break;
+        }
+        first.push(source.next().unwrap());
+    }
+    IterBufferState<T> prefix; prefix.values = first; prefix.anchor = source.state;
+    return (fromState<T,IterBufferState<T> >(prefix), source);
+}
+
+
+/**
+ * @brief count 迭代操作，保持 Lepus 值复制和作用域清理。
+ * @param source 来源游标、容器或连续存储。
+ * @return 操作结果。
+ */
+fn countIter<T>(Iter<T> &mut source) -> int64 {
+    return source.count();
+}
+
+
+/**
+ * @brief nth 迭代操作，保持 Lepus 值复制和作用域清理。
+ * @param source 来源游标、容器或连续存储。
+ * @param index 从零开始的下标。
+ * @return 操作结果。
+ */
+fn nth<T>(Iter<T> &mut source, int64 index) -> Option<T> {
+    return source.nth(index);
+}
+
+
+/**
+ * @brief last 迭代操作，保持 Lepus 值复制和作用域清理。
+ * @param source 来源游标、容器或连续存储。
+ * @return 操作结果。
+ */
+fn last<T>(Iter<T> &mut source) -> Option<T> {
+    return source.last();
+}
+
+
+/**
+ * @brief all 迭代操作，保持 Lepus 值复制和作用域清理。
+ * @param source 来源游标、容器或连续存储。
+ * @param predicate 元素筛选条件。
+ * @return 操作结果。
+ */
+fn all<T>(Iter<T> &mut source, bool fn(T) predicate) -> bool {
+    return source.all(predicate);
+}
+
+
+/**
+ * @brief any 迭代操作，保持 Lepus 值复制和作用域清理。
+ * @param source 来源游标、容器或连续存储。
+ * @param predicate 元素筛选条件。
+ * @return 操作结果。
+ */
+fn any<T>(Iter<T> &mut source, bool fn(T) predicate) -> bool {
+    return source.any(predicate);
+}
+
+
+/**
+ * @brief find 迭代操作，保持 Lepus 值复制和作用域清理。
+ * @param source 来源游标、容器或连续存储。
+ * @param predicate 元素筛选条件。
+ * @return 操作结果。
+ */
+fn find<T>(Iter<T> &mut source, bool fn(T) predicate) -> Option<T> {
+    return source.find(predicate);
+}
+
+
+/**
+ * @brief forEach 迭代操作，保持 Lepus 值复制和作用域清理。
+ * @param source 来源游标、容器或连续存储。
+ * @param action 元素处理函数。
+ * @return 无返回值。
+ */
+fn forEach<T>(Iter<T> &mut source, void fn(T) action) {
+    source.forEach(action);
+}
+
+
+/**
+ * @brief listIntoIter 迭代操作，保持 Lepus 值复制和作用域清理。
+ * @param source 来源游标、容器或连续存储。
+ * @return 操作结果。
+ */
+fn listIntoIter<T>(List<T> &mut source) -> Iter<T> {
+    IterListState<T> state;
+    state.values = __iterTakeList<T>(source);
+    return fromState<T,IterListState<T> >(state);
+}
+
+
+/**
+ * @brief 将 std::core::range 转为独立有状态游标。
+ * @param source 来源游标、容器或连续存储。
+ * @return 操作结果。
+ */
+fn fromRange(std::core::__Range source) -> Iter<int64> {
+    return intIter(source.start, source.stop, source.step);
+}
+
+
+/**
+ * @brief 编译器绑定的引用租约操作，引用单元由租约自动管理。
+ * @param source 来源游标、容器或连续存储。
+ * @return 操作结果。
+ */
+fn __iterLease<T>(List<T> &const source) -> Any ;
+
+/**
+ * @brief __iterLeaseLen 迭代操作。
+ * @param lease 拥有源存储的租约。
+ * @return 操作结果。
+ */
+fn __iterLeaseLen(Any lease) -> int64 ;
+
+/**
+ * @brief __iterConstRef 迭代操作。
+ * @param lease 拥有源存储的租约。
+ * @param position 当前元素下标。
+ * @return 操作结果。
+ */
+fn __iterConstRef<T>(Any lease, int64 position) -> T &const ;
+
+/**
+ * @brief __iterMutRef 迭代操作。
+ * @param lease 拥有源存储的租约。
+ * @param position 当前元素下标。
+ * @return 操作结果。
+ */
+fn __iterMutRef<T>(Any lease, int64 position) -> T &mut ;
+struct IterConstListState<T> {
+    Any lease;
+    int64 position; } impl IterNext<T &const> for IterConstListState<T>{}; impl IterConstListState<T> {
+    /**
+     * @brief next 迭代操作。
+     * @return 下一项；耗尽时返回 None。
+     */
+    fn next() -> Option<T &const> {
+        if (self.position >= __iterLeaseLen(self.lease)) {
+            return Option<T &const>::None;
+        }
+        T &const value = __iterConstRef<T>(self.lease, self.position);
+        self.position = self.position + 1;
+        return Option<T &const>::Value(&value);
+    }
+    /**
+     * @brief sizeHint 迭代操作。
+     * @return 操作结果。
+     */
+    fn sizeHint() -> (int64, Option<int64>) {
+        int64 remaining = __iterLeaseLen(self.lease) - self.position;
+        return (remaining, Option<int64>::Value(remaining));
+    }
+};
+struct IterMutListState<T> {
+    Any lease;
+    int64 position; } impl IterNext<T &mut> for IterMutListState<T>{}; impl IterMutListState<T> {
+    /**
+     * @brief next 迭代操作。
+     * @return 下一项；耗尽时返回 None。
+     */
+    fn next() -> Option<T &mut> {
+        if (self.position >= __iterLeaseLen(self.lease)) {
+            return Option<T &mut>::None;
+        }
+        T &mut value = __iterMutRef<T>(self.lease, self.position);
+        self.position = self.position + 1;
+        return Option<T &mut>::Value(&value);
+    }
+    /**
+     * @brief sizeHint 迭代操作。
+     * @return 操作结果。
+     */
+    fn sizeHint() -> (int64, Option<int64>) {
+        int64 remaining = __iterLeaseLen(self.lease) - self.position;
+        return (remaining, Option<int64>::Value(remaining));
+    }
+};
+
+
+/**
+ * @brief 借用列表，不复制元素，next 返回只读引用。
+ * @param source 来源游标、容器或连续存储。
+ * @return 操作结果。
+ */
+fn listIter<T>(List<T> &const source) -> Iter<T &const> {
+    IterConstListState<T> state;
+    state.lease = __iterLease<T>(source);
+    return fromState<T &const,IterConstListState<T> >(state);
+}
+
+
+/**
+ * @brief 借用可写列表，next 返回可写引用。
+ * @param source 来源游标、容器或连续存储。
+ * @return 操作结果。
+ */
+fn listIterMut<T>(List<T> &mut source) -> Iter<T &mut> {
+    IterMutListState<T> state;
+    state.lease = __iterLease<T>(source);
+    return fromState<T &mut,IterMutListState<T> >(state);
+}
+
+
+/**
+ * @brief 将容器存储交给迭代器，来源立即替换为空容器。
+ * @param source 来源游标、容器或连续存储。
+ * @return 操作结果。
+ */
+fn __iterTakeList<T>(List<T> &mut source) -> List<T> ;
+
+/**
+ * @brief __iterTakeSet 迭代操作。
+ * @param source 来源游标、容器或连续存储。
+ * @return 操作结果。
+ */
+fn __iterTakeSet<T>(Set<T> &mut source) -> Set<T> ;
+
+/**
+ * @brief __iterTakeMap 迭代操作。
+ * @param source 来源游标、容器或连续存储。
+ * @return 操作结果。
+ */
+fn __iterTakeMap<K,V>(Map<K,V> &mut source) -> Map<K,V> ;
+
+/**
+ * @brief setIntoIter 迭代操作。
+ * @param source 来源游标、容器或连续存储。
+ * @return 操作结果。
+ */
+fn setIntoIter<T>(Set<T> &mut source) -> Iter<T> {
+    Set<T> owned = __iterTakeSet<T>(source);
+    IterListState<T> state;
+    for (int64 i = 0; i < owned.len(); i = i + 1) {
+
+        state.values.push(owned.at(i));
+
+    }
+    return fromState<T,IterListState<T> >(state);
+}
+
+/**
+ * @brief 借用集合建立迭代器：把元素快照进迭代器状态，来源集合保持不变。
+ * @param source 来源集合，只读借用。
+ * @return 独立有状态的元素迭代器；迭代器本身仍是一次性消费。
+ */
+fn setIter<T>(Set<T> &const source) -> Iter<T> {
+    IterListState<T> state;
+    for (int64 i = 0; i < source.len(); i = i + 1) {
+
+        state.values.push(source.at(i));
+
+    }
+    return fromState<T,IterListState<T> >(state);
+}
+
+/**
+ * @brief mapIntoIter 迭代操作。
+ * @param source 来源游标、容器或连续存储。
+ * @return 操作结果。
+ */
+fn mapIntoIter<K,V>(Map<K,V> &mut source) -> Iter<Pair<K,V>> {
+    Map<K,V> owned = __iterTakeMap<K,V>(source);
+    IterListState<Pair<K,V>> state;
+    for (int64 i = 0; i < owned.len(); i = i + 1) {
+
+        state.values.push(Pair<K,V>::create(owned.keyAt(i), owned.valAt(i)));
+
+    }
+    return fromState<Pair<K,V>,IterListState<Pair<K,V>> >(state);
+}
+
+/**
+ * @brief 借用映射建立迭代器：把 Pair<K,V> 键值对快照进迭代器状态，来源映射保持不变。
+ * @param source 来源映射，只读借用。
+ * @return 独立有状态的 Pair<K,V> 迭代器；迭代器本身仍是一次性消费。
+ */
+fn mapIter<K,V>(Map<K,V> &const source) -> Iter<Pair<K,V>> {
+    IterListState<Pair<K,V>> state;
+    for (int64 i = 0; i < source.len(); i = i + 1) {
+
+        state.values.push(Pair<K,V>::create(source.keyAt(i), source.valAt(i)));
+
+    }
+    return fromState<Pair<K,V>,IterListState<Pair<K,V>> >(state);
+}
+
+/** @brief 读取数组或 Span 的只读引用，来源必须覆盖游标生命周期。 */
+struct IterSpanState<T> {
+    T &const source;
+    int64 length;
+    int64 position; } impl IterNext<T &const> for IterSpanState<T>{}; impl IterSpanState<T> {
+    /**
+     * @brief next 迭代操作。
+     * @return 下一项；耗尽时返回 None。
+     */
+    fn next() -> Option<T &const> {
+        if (self.position >= self.length) {
+            return Option<T &const>::None;
+        }
+        T &const value = &std::core::index(self.source, self.position);
+        self.position = self.position + 1;
+        return Option<T &const>::Value(&value);
+    }
+    /**
+     * @brief sizeHint 迭代操作。
+     * @return 操作结果。
+     */
+    fn sizeHint() -> (int64, Option<int64>) {
+        int64 left = self.length - self.position;
+        return (left, Option<int64>::Value(left));
+    }
+};
+
+/**
+ * @brief fromSpan 迭代操作。
+ * @param source 来源游标、容器或连续存储。
+ * @param length 连续存储的有效元素数量。
+ * @return 操作结果。
+ */
+fn fromSpan<T>(T &const source, int64 length) -> Iter<T &const> {
+    assert(length >= 0, "迭代器长度不能为负数");
+    IterSpanState<T> state;
+    state.source = &source;
+    state.length = length;
+    return fromState<T &const,IterSpanState<T> >(state);
+}
+
+/** @brief 按 Lepus 字符模型遍历字符串字节，持有独立字符串副本。 */
+struct IterCharsState {
+    String source;
+    int64 position; } impl IterNext<char> for IterCharsState {}; impl IterCharsState {
+    /**
+     * @brief next 迭代操作。
+     * @return 下一项；耗尽时返回 None。
+     */
+    fn next() -> Option<char> {
+        if (self.position >= len(self.source)) {
+            return Option<char>::None;
+        }
+        char value = self.source[self.position];
+        self.position = self.position + 1;
+        return Option<char>::Value(value);
+    }
+    /**
+     * @brief sizeHint 迭代操作。
+     * @return 操作结果。
+     */
+    fn sizeHint() -> (int64, Option<int64>) {
+        int64 left = len(self.source) - self.position;
+        return (left, Option<int64>::Value(left));
+    }
+};
+
+/**
+ * @brief chars 迭代操作。
+ * @param source 来源游标、容器或连续存储。
+ * @return 操作结果。
+ */
+fn chars(String source) -> Iter<char> {
+    IterCharsState state;
+    state.source = source;
+    return fromState<char,IterCharsState>(state);
+}
+
+/** @brief 惰性无限重复一个值，可配合 take 创建有限输出。 */
+struct IterRepeatState<T> {
+    T value; } impl IterNext<T> for IterRepeatState<T>{}; impl IterRepeatState<T> {
+    /**
+     * @brief next 迭代操作。
+     * @return 下一项；耗尽时返回 None。
+     */
+    fn next() -> Option<T> {
+        return Option<T>::Value(self.value);
+    }
+    /**
+     * @brief sizeHint 迭代操作。
+     * @return 操作结果。
+     */
+    fn sizeHint() -> (int64, Option<int64>) {
+        return (0, Option<int64>::None);
+    }
+};
+
+/**
+ * @brief repeat 迭代操作。
+ * @param value 元素值。
+ * @return 操作结果。
+ */
+fn repeat<T>(T value) -> Iter<T> {
+    IterRepeatState<T> state;
+    state.value = value;
+    return fromState<T,IterRepeatState<T> >(state);
+}
+
+
+/**
+ * @brief 复制状态结构体到迭代器专有存储，不保存局部地址。
+ * @param state 初始状态值。
+ * @return 操作结果。
+ */
+fn __iterBox<S>(S state) -> Any ;
+
+
+/** 按键分组，保留每组中元素的来源顺序。消费有限游标。 */
+fn groupBy<T,K>(Iter<T> source, K fn(T) key_of) -> Map<K,List<T>> {
+    Map<K,int64> positions;
+    List<K> keys;
+    List<int64> heads;
+    List<int64> tails;
+    List<int64> links;
+    List<T> values;
+    while (true) {
+        Option<T> next = source.next();
+        if (next.isNone()) { break; }
+        T item = next.take();
+        K key = key_of(item);
+        int64 index = values.len();
+        if (positions.contains(key) == 0) {
+            positions.put(key,keys.len());
+            keys.push(key);
+            heads.push(index);
+            tails.push(index);
+        } else {
+            int64 group = positions[key];
+            links[tails[group]] = index;
+            tails[group] = index;
+        }
+        links.push(-1);
+        values.push(move item);
+    }
+
+    Map<K,List<T>> groups;
+    int64 group = 0;
+    while (group < keys.len()) {
+        List<T> items;
+        int64 index = heads[group];
+        while (index >= 0) {
+            items.push(values[index]);
+            index = links[index];
+        }
+        groups.put(keys[group],move items);
+        group = group + 1;
+    }
+    return groups;
+}
+
+/** 惰性分块状态，最后一块可以短于指定长度。 */
+struct __IterChunkState<T> {
+    Iter<T> source;
+    int64 length;
+    bool finished; } impl IterNext<List<T>> for __IterChunkState<T>{}; impl __IterChunkState<T> {
+
+    /** 读取下一块，耗尽时返回 None。 */
+    fn next() -> Option<List<T>> {
+        if (self.finished) { return Option<List<T>>::None; }
+        List<T> block;
+        while (block.len() < self.length) {
+            Option<T> item = self.source.next();
+            if (item.isNone()) { self.finished = true; break; }
+            block.push(item.take());
+        }
+        if (block.len() == 0) { return Option<List<T>>::None; }
+        return Option<List<T>>::Value(move block);
+    }
+
+    /** 返回剩余分块数的保守区间。 */
+    fn sizeHint() -> (int64,Option<int64>) {
+        if (self.finished) { return (0,Option<int64>::Value(0)); }
+        return (0,Option<int64>::None);
+    }
+};
+
+/** 按正长度惰性分块，保留最后的非空短块。长度小于一时触发断言。 */
+fn chunk<T>(Iter<T> source, int64 length) -> Iter<List<T>> {
+    assert(length > 0, "chunk length must be positive");
+    __IterChunkState<T> state;
+    state.source = move source;
+    state.length = length;
+    return fromState<List<T>,__IterChunkState<T>>(state);
+}
+
+/* ---- 并发原语（全部位于 std::core） ---- */
+
+/** 可跨任务传递的值标记接口；由编译器按字段/捕获自动推导。 */
+trait Send {}
+
+/** 可跨任务共享只读访问的值标记接口；由编译器按字段自动推导。 */
+trait Sync {}
+
+/* 并发原语状态码。 */
+const int64 READY = 0;
+const int64 TIMEOUT = 1;
+const int64 CLOSED = 2;
+const int64 CANCELLED = 3;
+const int64 FULL = 4;
+const int64 FAILED = 5;
+const int64 INVALID = 6;
+
+/* 低层运行时原语声明；由编译器降级到运行时服务。 */
+fn __channelCreate(int64 capacity) -> int64 ;
+fn __channelClose(int64 handle) ;
+fn __poll(int64 handle, int64 millis) -> int64 ;
+fn __channelSend<T>(int64 handle, int64 millis, T value) -> int64 ;
+fn __channelTake<T>() -> T ;
+fn __fetchAdd(int64 handle, int64 delta) -> int64 ;
+fn __compareExchange(int64 handle, int64 expected, int64 desired) -> bool ;
+fn __rwlockCreate() -> int64 ;
+fn __rwlockAcquireRead(int64 handle) ;
+fn __rwlockReleaseRead(int64 handle) ;
+fn __rwlockAcquireWrite(int64 handle) ;
+fn __rwlockReleaseWrite(int64 handle) ;
+
+/** 跨线程引用计数句柄，复制与清理由对象表维护。 */
+opcode __ArcStorage {
+    new = __std_arc_empty;
+    copy = __std_arc_copy;
+    drop = __std_object_free;
+};
+
+fn __arcCreate<T>(T value) -> __ArcStorage ;
+fn __arcGet<T>(int64 handle) -> T ;
+fn __arcDowngrade(int64 handle) -> __ArcStorage ;
+fn __arcUpgrade(int64 handle) -> __ArcStorage ;
+fn __arcExpired(int64 handle) -> bool ;
+
+/** 原子引用计数共享所有权，等价于关键字类型 `T &arc`。 */
+struct Arc<T> {
+    __ArcStorage __storage;
+}; impl Arc<T> {
+
+    /** 把值捕获为共享快照，返回持有新快照的强引用。 */
+    static fn create(T value) -> Arc<T> {
+        self.__storage = __arcCreate<T>(move value);
+    }
+
+    /** 查询句柄是否为空。 */
+    fn isEmpty() -> bool { return self.__storage.opcode == 0; }
+
+    /** 增加一份强引用；普通赋值也采用相同的所有权语义。 */
+    fn clone() -> Arc<T> { return self; }
+
+    /** 在当前线程恢复独立的值副本；空句柄触发运行时错误。 */
+    fn get() -> T { return __arcGet<T>(self.__storage.opcode); }
+
+    /** 创建可跨线程传递的弱引用。空强引用产生空弱引用。 */
+    fn downgrade() -> Weak<T> {
+        Weak<T> result;
+        result.__storage = __arcDowngrade(self.__storage.opcode);
+        return move result;
+    }
+
+    /** 释放当前强引用；最后一份强引用释放载荷。 */
+    fn close() { self.__storage = __ArcStorage::new(); }
+};
+
+/** 弱引用，等价于关键字类型 `T &weak`；仅观察 Arc 载荷的存活状态。 */
+struct Weak<T> {
+    __ArcStorage __storage;
+}; impl Weak<T> {
+
+    /** 检查当前时刻是否已经失效；空句柄也视为失效。 */
+    fn isExpired() -> bool { return __arcExpired(self.__storage.opcode); }
+
+    /** 原子地尝试取得强引用，失效时返回空 Arc。 */
+    fn upgrade() -> Arc<T> {
+        Arc<T> result;
+        result.__storage = __arcUpgrade(self.__storage.opcode);
+        return move result;
+    }
+
+    /** 释放当前弱引用。 */
+    fn close() { self.__storage = __ArcStorage::new(); }
+};
+
+/** 原子槽，等价于关键字类型 `T &atom`。 */
+@MoveOnly struct Atomic<T> {
+    /** 共享槽标识。 */
+    int64 __identity;
+}; impl Atomic<T> {
+
+    /** 以给定初始值创建原子槽。 */
+    static fn create(T value) -> Atomic<T> {
+        self.__identity = std::core::__sharedCreate<T>(move value);
+    }
+
+    /** 读取当前值。 */
+    fn load() -> T { return std::core::__sharedGet<T>(self.__identity); }
+
+    /** 写入新值。 */
+    fn store(T value) { std::core::__sharedSet<T>(self.__identity, move value); }
+
+    /** 写入新值并返回旧值。 */
+    fn swap(T value) -> T { return std::core::__sharedSwap<T>(self.__identity, move value); }
+
+    /** 整数槽原子加并返回旧值；非 int64 槽由运行时拒绝。 */
+    fn fetchAdd(int64 delta) -> int64 { return __fetchAdd(self.__identity, delta); }
+
+    /** 整数槽比较并交换；成功返回 true。 */
+    fn compareExchange(int64 expected, int64 desired) -> bool {
+        return __compareExchange(self.__identity, expected, desired);
+    }
+
+    /** 共享槽标识。 */
+    fn id() -> int64 { return self.__identity; }
+};
+
+/** 读写锁读守卫；离开作用域自动释放读锁。 */
+@MoveOnly struct ReadGuard<T> {
+    int64 __lock;
+    int64 __identity;
+    bool __active;
+} impl Drop for ReadGuard<T>{}; impl ReadGuard<T> {
+
+    /** 读取当前受保护值的副本。 */
+    fn get() -> T { return std::core::__sharedGet<T>(self.__identity); }
+
+    /** 释放读锁。 */
+    fn drop() {
+        if (self.__active) {
+            self.__active = false;
+            __rwlockReleaseRead(self.__lock);
+        }
+    }
+};
+
+/** 读写锁写守卫；离开作用域自动释放写锁。 */
+@MoveOnly struct WriteGuard<T> {
+    int64 __lock;
+    int64 __identity;
+    bool __active;
+} impl Drop for WriteGuard<T>{}; impl WriteGuard<T> {
+
+    /** 读取当前受保护值的副本。 */
+    fn get() -> T { return std::core::__sharedGet<T>(self.__identity); }
+
+    /** 写回受保护值。 */
+    fn set(T value) { std::core::__sharedSet<T>(self.__identity, move value); }
+
+    /** 释放写锁。 */
+    fn drop() {
+        if (self.__active) {
+            self.__active = false;
+            __rwlockReleaseWrite(self.__lock);
+        }
+    }
+};
+
+/** 读写锁保护的值，等价于关键字类型 `T &rwlock`。 */
+@MoveOnly struct RwLock<T> {
+    int64 __lock;
+    int64 __identity;
+}; impl RwLock<T> {
+
+    /** 创建读写锁保护的共享值。 */
+    static fn create(T value) -> RwLock<T> {
+        self.__lock = __rwlockCreate();
+        self.__identity = std::core::__sharedCreate<T>(move value);
+    }
+
+    /** 取得读守卫。 */
+    fn read() -> ReadGuard<T> {
+        __rwlockAcquireRead(self.__lock);
+        ReadGuard<T> guard;
+        guard.__lock = self.__lock;
+        guard.__identity = self.__identity;
+        guard.__active = true;
+        return move guard;
+    }
+
+    /** 取得写守卫。 */
+    fn write() -> WriteGuard<T> {
+        __rwlockAcquireWrite(self.__lock);
+        WriteGuard<T> guard;
+        guard.__lock = self.__lock;
+        guard.__identity = self.__identity;
+        guard.__active = true;
+        return move guard;
+    }
+
+    /** 在读锁下执行闭包，返回闭包结果。 */
+    fn withRead<R>(R fn(T &const) action) -> R {
+        let guard = self.read();
+        let value : T = guard.get();
+        return action(&value);
+    }
+
+    /** 在写锁下执行闭包，并把闭包结束后的值写回共享槽。 */
+    fn withWrite<R>(R fn(T &mut) action) -> R {
+        let mut guard = self.write();
+        let mut value : T = guard.get();
+        defer { guard.set(value); }
+        return action(&value);
+    }
+
+};
+
+/** 独占互斥锁保护的共享值。 */
+@MoveOnly struct Mutex<T> {
+    RwLock<T> __inner;
+}; impl Mutex<T> {
+
+    /** 创建互斥锁保护的共享值。 */
+    static fn create(T value) -> Mutex<T> {
+        self.__inner = RwLock<T>::create(move value);
+    }
+
+    /** 取得独占守卫。 */
+    fn lock() -> WriteGuard<T> { return self.__inner.write(); }
+
+    /** 在独占锁下执行闭包，并把闭包结束后的值写回共享槽。 */
+    fn withLock<R>(R fn(T &mut) action) -> R {
+        let mut guard = self.lock();
+        let mut value : T = guard.get();
+        defer { guard.set(value); }
+        return action(&value);
+    }
+};
+
+/** 通道接收结果：status 为零时 value 有效。 */
+struct Receive<T> {
+    int64 status;
+    T value;
+}; impl Receive<T> {
+
+    /** 本次接收是否成功。 */
+    fn isReady() -> bool { return self.status == READY; }
+};
+
+/** 通道发送端；复制发送端共享同一队列。 */
+struct Sender<T> {
+    int64 __handle;
+}; impl Sender<T> {
+
+    /** 阻塞发送，成功返回 READY。 */
+    fn send(T value) -> int64 { return __channelSend<T>(self.__handle, -1, move value); }
+
+    /** 尝试发送，不等待。 */
+    fn trySend(T value) -> int64 { return __channelSend<T>(self.__handle, 0, move value); }
+
+    /** 带超时发送，负一表示无限等待。 */
+    fn sendFor(T value, int64 millis) -> int64 { return __channelSend<T>(self.__handle, millis, move value); }
+
+    /** 关闭通道，后续接收先排空再返回 CLOSED。 */
+    fn close() { if (self.__handle > 0) { __channelClose(self.__handle); } }
+};
+
+/** 通道接收端。 */
+@MoveOnly struct Receiver<T> {
+    int64 __handle;
+}; impl Receiver<T> {
+
+    /** 带超时接收，负一表示无限等待。 */
+    fn receiveFor(int64 millis) -> Receive<T> {
+        Receive<T> result;
+        if (self.__handle <= 0) { result.status = INVALID; return result; }
+        result.status = __poll(self.__handle, millis);
+        if (result.status == READY) { result.value = __channelTake<T>(); }
+        return result;
+    }
+
+    /** 阻塞接收。 */
+    fn receive() -> Receive<T> { return self.receiveFor(-1); }
+
+    /** 尝试接收，不等待。 */
+    fn tryReceive() -> Receive<T> { return self.receiveFor(0); }
+
+    /** 关闭通道。 */
+    fn close() { if (self.__handle > 0) { __channelClose(self.__handle); } }
+};
+
+/** 创建有界多生产者多消费者通道，容量必须为正。 */
+fn channel<T>(int64 capacity) -> (Sender<T>, Receiver<T>) {
+    Sender<T> sender;
+    Receiver<T> receiver;
+    int64 handle = __channelCreate(capacity);
+    sender.__handle = handle;
+    receiver.__handle = handle;
+    return (move sender, move receiver);
+}
+
+/* ---- 任务与取消（std::core） ---- */
+
+fn __threadCreateWith<T>(void fn(T) task, T value) -> int64 ;
+fn __threadWait(int64 handle) ;
+fn __threadWaitFor(int64 handle, int64 millis) -> bool ;
+fn __threadState(int64 handle) -> int64 ;
+fn __threadRequestStop(int64 handle) ;
+fn __threadStopRequested() -> bool ;
+fn __threadSleepFor(int64 millis) -> int64 ;
+
+/** 任务启动包：通道句柄与无参入口函数。 */
+struct __TaskStart<T> {
+    int64 __channel;
+    T fn() __work;
+};
+
+/** 任务入口：调用静态入口并把结果发送回任务通道。 */
+fn __taskEntry<T>(__TaskStart<T> start) {
+    T value = start.__work();
+    __channelSend<T>(start.__channel, -1, value);
+}
+
+/** 任务句柄：等待任务完成并取回结果。 */
+@MoveOnly struct Task<T> {
+    int64 __thread;
+    int64 __channel;
+}; impl Task<T> {
+
+    /** 等待任务结束并返回结果；重复等待由运行时拒绝。 */
+    fn join() -> T {
+        __threadWait(self.__thread);
+        int64 status = __poll(self.__channel, -1);
+        assert(status == READY, "任务没有产生结果");
+        return __channelTake<T>();
+    }
+
+    /** 请求任务协作停止。 */
+    fn cancel() { __threadRequestStop(self.__thread); }
+
+    /** 查询任务是否已经结束。 */
+    fn isFinished() -> bool { return __threadState(self.__thread) != 0; }
+
+    /** 放弃等待结果；线程资源在进程结束时统一回收。 */
+    fn detach() { }
+};
+
+/** 启动一个无参静态任务，返回可等待的结果句柄。 */
+fn spawn<T>(T fn() work) -> Task<T> {
+    Task<T> task;
+    task.__channel = __channelCreate(1);
+    __TaskStart<T> start;
+    start.__channel = task.__channel;
+    start.__work = work;
+    task.__thread = __threadCreateWith<__TaskStart<T>>(__taskEntry<T>, start);
+    return move task;
+}
+
+/** 当前任务是否收到停止请求。 */
+fn stopRequested() -> bool { return __threadStopRequested(); }
+
+/** 可取消睡眠，负毫秒报错；成功返回 READY。 */
+fn sleepFor(int64 millis) -> int64 {
+    assert(millis >= 0, "睡眠毫秒数不能为负数");
+    return __threadSleepFor(millis);
+}
+
+/** 带一个初始参数的任务启动包。 */
+struct __TaskStart2<T,A> {
+    int64 __channel;
+    T fn(A) __work;
+    A __argument;
+};
+
+/** 带参任务入口：调用静态入口并把结果发送回任务通道。 */
+fn __taskEntry2<T,A>(__TaskStart2<T,A> start) {
+    T value = start.__work(start.__argument);
+    __channelSend<T>(start.__channel, -1, value);
+}
+
+/** 启动一个带初始参数的静态任务，返回可等待的结果句柄。 */
+fn spawnWith<T,A>(A argument, T fn(A) work) -> Task<T> {
+    Task<T> task;
+    task.__channel = __channelCreate(1);
+    __TaskStart2<T,A> start;
+    start.__channel = task.__channel;
+    start.__work = work;
+    start.__argument = argument;
+    task.__thread = __threadCreateWith<__TaskStart2<T,A>>(__taskEntry2<T,A>, start);
+    return move task;
+}
+
+/* ---- 并发标记接口实现 ---- */
+impl Send for Arc<T> {}
+impl Sync for Arc<T> {}
+impl !Send for ReadGuard<T> {}
+impl !Send for WriteGuard<T> {}
+
+impl !Sync for ReadGuard<T> {}
+impl !Sync for WriteGuard<T> {}

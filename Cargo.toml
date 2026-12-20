@@ -1,0 +1,19 @@
+[package]
+name = "haresay"
+version = "0.1.0"
+edition = "2021"
+description = "Lepus source -> frontend lex/grammar check -> tokens -> LLM -> Rust/Python/direct result, with build-run-verify and auto-repair"
+
+[dependencies]
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "time", "process", "io-util"] }
+reqwest = { version = "0.12", features = ["json"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "0.9"
+anyhow = "1"
+# HareParse 生成的严格语法检查器（本地 crate）
+lepus-parser = { path = "grammar/lepus_parser" }
+
+[profile.release]
+opt-level = 2
+strip = true

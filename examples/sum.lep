@@ -1,0 +1,10 @@
+// 计算 1..100 的累加和并输出
+fn main() {
+    int64 n = 0;
+    int64 i = 1;
+    while (i <= 100) {
+        n = n + i;
+        i = i + 1;
+    }
+    println(format("{}", n));
+}
