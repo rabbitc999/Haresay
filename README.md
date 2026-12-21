@@ -126,6 +126,7 @@ cargo run -- prompt --file path/to/program.lep
 cargo run -- config                     # 看看当前生效的配置
 cargo run -- cases                      # 列出内置测试用例
 cargo run -- run --file x.lep           # 转译并验证（含自动纠错）
+cargo run -- run --file x.lep --show-reasoning  # 同时完整打印 AI 的思维链
 cargo run -- prompt --case sum_1_100    # 查看将发给 AI 的完整提示词
 ```
 
@@ -161,6 +162,16 @@ cargo run -- check --response reply.txt --expect 5050 --backend direct
 2. runner 侧给 Python 子进程设 `PYTHONIOENCODING=utf-8`，从根上让字节正确。
 
 这部分由 `[prompts].runtime_context` 控制，`--runtime-context off` 可关掉；5 个系统提示词里也各有一段同样的规则作为冗余。
+
+### 把 AI 的思维链留下来
+
+`[api].thinking = true` 时，请求会带上 `{"thinking":{"type":"enabled"}}`，模型在 `reasoning_content` 字段里返回自然语言思考过程。harness 现在把这段思维链**全文**接住并落盘，而不是只数个字符就丢掉——毕竟"看 AI 是怎么想的"本身就是实验的一部分。
+
+- 每轮 AI 调用后，思维链写到 `runs/<stamp>/attempt_N/reasoning.txt`；没有内容时不留空文件。
+- `run` 默认在命令行显示前 12 行预览并给出完整文件路径；加 `--show-reasoning` 打印全文。
+- `eval` 把每轮思维链随其他产物一并保存，批量报告的 `summary.md` 增加 `reasoning chars` 一列，指向这些文件。
+
+实测一条：`deepseek-flash` 翻译 `gcd(84,36)` 时会先在思维链里纠结"用户说要 Rust，但系统提示词要求输出 Python"，最后按系统提示词走——这些权衡过程现在都能看到。
 
 ### 出错会自己改
 

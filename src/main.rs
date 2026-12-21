@@ -57,7 +57,7 @@ impl Args {
             } else if let Some(rest) = a.strip_prefix("--") {
                 if let Some((k, v)) = rest.split_once('=') {
                     flags.insert(k.to_string(), v.to_string());
-                } else if matches!(rest, "bare" | "help") {
+                } else if matches!(rest, "bare" | "help" | "show-reasoning") {
                     bools.insert(rest.to_string());
                 } else if i + 1 < raw.len() && !raw[i + 1].starts_with("--") {
                     flags.insert(rest.to_string(), raw[i + 1].clone());
@@ -235,6 +235,40 @@ fn truncate(s: &str, max_chars: usize) -> String {
         out.push_str("...[truncated]");
     }
     out
+}
+
+/// 把 AI 的思维链（reasoning_content）写入 attempt 目录，供事后查阅。
+/// 无内容时返回 false，且不留空文件，避免污染产物目录。
+fn save_reasoning(adir: &Path, reasoning: &str) -> bool {
+    if reasoning.trim().is_empty() {
+        return false;
+    }
+    let _ = std::fs::write(adir.join("reasoning.txt"), reasoning);
+    true
+}
+
+/// 在命令行展示思维链。full=false 时只显示前若干行预览，并提示完整文件位置。
+fn print_reasoning(reasoning: &str, full: bool, path: &Path) {
+    if reasoning.trim().is_empty() {
+        return;
+    }
+    let count = reasoning.chars().count();
+    println!("  --- AI thinking ({count} chars) ---");
+    let lines: Vec<&str> = reasoning.lines().collect();
+    if full {
+        for line in &lines {
+            println!("  | {}", truncate(line, 300));
+        }
+    } else {
+        for line in lines.iter().take(12) {
+            println!("  | {}", truncate(line, 300));
+        }
+        if lines.len() > 12 {
+            println!("  | ... ({} more lines)", lines.len() - 12);
+        }
+        println!("  full chain-of-thought saved to: {}", path.display());
+    }
+    println!("  --- /AI thinking ---");
 }
 
 fn frontend_error_message(diags: &[Diagnostic]) -> String {
@@ -858,6 +892,8 @@ async fn run_case_api(
 
         let raw = outcome.text.clone();
         let _ = std::fs::write(adir.join("response.txt"), &raw);
+        // 保存本轮 AI 思维链全文，供事后查阅（批量评测不打印到终端）。
+        let _ = save_reasoning(&adir, &outcome.reasoning);
 
         let ev = evaluate(cfg, &raw, &adir, Some(&case.expected_stdout), &case.stdin).await;
 
@@ -903,7 +939,7 @@ async fn run_case_api(
 
     if attempts > 0 {
         let last = out_dir.join(format!("attempt_{attempts}"));
-        for f in ["response.txt", "feedback.txt", "tests.json", "tests_report.json", "stdout.txt", "stderr.txt", "compile.log"] {
+        for f in ["response.txt", "reasoning.txt", "feedback.txt", "tests.json", "tests_report.json", "stdout.txt", "stderr.txt", "compile.log"] {
             let src = last.join(f);
             if src.exists() {
                 let _ = std::fs::copy(&src, out_dir.join(f));
@@ -1132,20 +1168,22 @@ fn write_round(
             unresolved.iter().map(|r| format!("`{}` ({})", r.id, r.status)).collect::<Vec<_>>().join(", ")
         }
     ));
-    md.push_str("| case | first | final | attempts | files | AI tests | self-test | ms | tokens in/out | status | note |\n");
-    md.push_str("|---|---|---|---|---|---|---|---|---|---|---|\n");
+    md.push_str("| case | first | final | attempts | files | AI tests | self-test | ms | tokens in/out | reasoning chars | status | note |\n");
+    md.push_str("|---|---|---|---|---|---|---|---|---|---|---|---|\n");
     for r in results {
         let note = truncate(&r.reason.replace('|', "\\|").replace('\n', " "), 150);
+        let reasoning_chars: usize = r.attempt_log.iter().map(|a| a.reasoning_chars).sum();
         md.push_str(&format!(
-            "| {} | {} | {} | {}/{} | {} | {} | {} | {} | {}/{} | {} | {} |\n",
+            "| {} | {} | {} | {}/{} | {} | {} | {} | {} | {}/{} | {} | {} | {} |\n",
             r.id,
             if r.first_attempt_pass { "pass" } else { "fail" },
             if r.pass { "pass" } else { "fail" },
             r.attempts, r.max_attempts, r.files.len(),
             tests_cell(r), self_test_cell(r), r.total_latency_ms,
-            r.total_prompt_tokens, r.total_completion_tokens, r.status, note
+            r.total_prompt_tokens, r.total_completion_tokens, reasoning_chars, r.status, note
         ));
     }
+    md.push_str("\n> 每轮 AI 思维链全文见对应用例目录下的 `attempt_N/reasoning.txt`（thinking 开启时）。\n");
     if !unresolved.is_empty() {
         md.push_str("\n> 部分用例仍未通过：请调整提示词（config.toml 的 [prompts]）后重跑。\n");
     }
@@ -1217,6 +1255,8 @@ TARGET / MODE
   --python <path> / --rustc <path> 解释器 / 编译器路径
   --lepus <path>                   真实 Lepus 编译器路径（direct 必需；其他模式把其输出发给 AI）
   --bare                           基线：只发原文，无系统提示词
+  --show-reasoning                 在命令行完整打印 AI 思维链（reasoning_content）；默认只显示预览，
+                                   完整内容始终保存到 runs/<stamp>/attempt_N/reasoning.txt
   --runtime-context <on|off>       注入运行时事实（时间/OS/工具链/stdout 编码）+ 必须 UTF-8、
                                    不许降级语言的硬指令（config: prompts.runtime_context）
 
@@ -1329,6 +1369,12 @@ async fn cmd_run(args: &Args) -> Result<()> {
         let outcome = client.chat(&messages).await?;
         let latency_ms = started.elapsed().as_millis() as u64;
         std::fs::write(adir.join("response.txt"), &outcome.text)?;
+
+        // 保存并展示 AI 思维链（reasoning_content）。
+        let reasoning_path = adir.join("reasoning.txt");
+        if save_reasoning(&adir, &outcome.reasoning) {
+            print_reasoning(&outcome.reasoning, args.has("show-reasoning"), &reasoning_path);
+        }
 
         let ev = if case.expected_stdout.is_empty() && cfg.backend == Backend::Direct {
             evaluate_direct(&cfg, &outcome.text, &adir, None).await
