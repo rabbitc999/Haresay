@@ -78,6 +78,8 @@ pub struct FrontendOutput {
     pub tokens: Vec<Token>,
     pub line_count: usize,
     pub token_count: usize, // 不含注释与 EOF
+    /// 符号与作用域分析结果（高级认字先生）：名字绑定，不含类型。
+    pub symbols: crate::lepus_symbols::SymbolTable,
 }
 
 /// 前端分析结果：成功携带 Token 流，失败携带带行列号的诊断列表。
@@ -557,8 +559,15 @@ fn needs_preprocessing(source: &str) -> bool {
 /// 前端总入口：词法分析 → 严格文法检验 → 轻量结构检查。
 ///
 /// 严格检验由文法文件生成的 parser 完成；含预处理期特性（宏/构建选项/编译期
-/// 注解）的源码降级到轻量检查，避免误报。
+/// 注解）的源码降级到轻量检查，避免误报。默认开启符号分析。
+#[allow(dead_code)] // 供测试与外部库调用；主程序走 analyze_with_symbols 以传配置开关
 pub fn analyze(source: &str) -> FrontendResult {
+    analyze_with_symbols(source, true)
+}
+
+/// 与 [`analyze`] 相同，但可用 `symbols_enabled` 关闭符号分析（高级认字先生）。
+/// 关闭时不做名字绑定与重复声明检查，绑定表为空。
+pub fn analyze_with_symbols(source: &str, symbols_enabled: bool) -> FrontendResult {
     let (tokens, mut errors) = lex(source);
     if errors.is_empty() {
         if needs_preprocessing(source) {
@@ -571,12 +580,31 @@ pub fn analyze(source: &str) -> FrontendResult {
     if !errors.is_empty() {
         return Err(errors);
     }
+    // 高级认字先生：名字绑定 + 作用域解析（不记类型）。
+    // Error（同一作用域重复声明）直接拦下；Warning（未声明使用）随绑定表发给 AI 参考。
+    let symbols = if symbols_enabled {
+        crate::lepus_symbols::analyze(&tokens)
+    } else {
+        crate::lepus_symbols::SymbolTable::default()
+    };
+    for d in &symbols.diagnostics {
+        if d.severity == crate::lepus_symbols::Severity::Error {
+            errors.push(Diagnostic {
+                line: d.line,
+                col: d.col,
+                message: format!("符号检查：{}", d.message),
+            });
+        }
+    }
+    if !errors.is_empty() {
+        return Err(errors);
+    }
     let token_count = tokens
         .iter()
         .filter(|t| t.kind != TokenKind::Comment && t.kind != TokenKind::Eof)
         .count();
     let line_count = source.lines().count().max(1);
-    Ok(FrontendOutput { tokens, line_count, token_count })
+    Ok(FrontendOutput { tokens, line_count, token_count, symbols })
 }
 
 // ---------------------------------------------------------------------------
@@ -622,6 +650,11 @@ pub fn build_request(source: &str, out: &FrontendOutput) -> String {
         s.push_str("注意：源码包含宏语法（MACRO token），请按系统消息中的「宏处理规则」先在脑中展开，再输出目标代码/结果。\n\n");
     }
     s.push_str("请以“一”中的源码语义为准，“二”中的 Token 流作为辅助，输出等价 Rust 代码与测试（遵循系统消息中的输出契约）。\n");
+    let bindings = crate::lepus_symbols::render_bindings(&out.symbols);
+    if !bindings.is_empty() {
+        s.push('\n');
+        s.push_str(&bindings);
+    }
     s
 }
 

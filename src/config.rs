@@ -122,6 +122,8 @@ pub struct Config {
     pub modules_enabled: bool,
     pub core_api: PathBuf,          // 手写固化的 std::core API 摘要 md，放稳定区
     pub module_paths: Vec<PathBuf>, // import 搜索路径
+    // [symbols]（高级认字先生：名字绑定 + 作用域解析，不记类型）
+    pub symbols_enabled: bool,      // 是否跑符号分析并把绑定表注入提示词
 
     pub config_path: Option<PathBuf>,
     pub config_dir: PathBuf,
@@ -171,6 +173,13 @@ struct FileConfig {
     prompts: FilePrompts,
     tests: FileTests,
     modules: FileModules,
+    symbols: FileSymbols,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct FileSymbols {
+    enabled: Option<bool>,
 }
 
 #[derive(Deserialize, Default)]
@@ -271,6 +280,7 @@ pub(crate) fn default_config() -> Config {
         modules_enabled: true,
         core_api: PathBuf::from("prompts/core_api.md"),
         module_paths: Vec::new(),
+        symbols_enabled: true,
         config_path: None,
         config_dir: project_root(),
     }
@@ -497,6 +507,11 @@ fn apply_file_config(c: &mut Config, f: FileConfig) -> Result<()> {
     if let Some(v) = m.paths {
         c.module_paths = v.into_iter().map(PathBuf::from).collect();
     }
+
+    let sy = f.symbols;
+    if let Some(v) = sy.enabled {
+        c.symbols_enabled = v;
+    }
     Ok(())
 }
 
@@ -602,6 +617,8 @@ pub fn render_toml(c: &Config) -> String {
     s.push_str(&format!("core_api = {:?}\n", c.core_api.display().to_string()));
     let paths: Vec<String> = c.module_paths.iter().map(|p| p.display().to_string()).collect();
     s.push_str(&format!("paths = {:?}\n\n", paths));
+    s.push_str("[symbols]\n");
+    s.push_str(&format!("enabled = {}   # name binding + scope resolution (no types); inject binding table into prompt\n\n", c.symbols_enabled));
     s.push_str(&format!("# active system prompt: {}\n", c.system_prompt_path().display()));
     s
 }

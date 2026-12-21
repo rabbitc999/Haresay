@@ -13,6 +13,7 @@ mod extract;
 mod lepus_compiler;
 mod lepus_context;
 mod lepus_frontend;
+mod lepus_symbols;
 mod lepus_modules;
 mod prompt;
 mod runner;
@@ -285,7 +286,7 @@ fn frontend_error_message(diags: &[Diagnostic]) -> String {
 /// 用户消息 = 源码 + Token 流 + import 的模块源码 + 打开的符号清单（不稳定区）。
 /// core 模块摘要在 prompt.rs 的稳定区注入，不在这里。
 fn prepare_request(lepus_source: &str, cfg: &Config) -> Result<String, Vec<Diagnostic>> {
-    let out = lepus_frontend::analyze(lepus_source)?;
+    let out = lepus_frontend::analyze_with_symbols(lepus_source, cfg.symbols_enabled)?;
     let mut request = lepus_frontend::build_request(lepus_source, &out);
     if cfg.modules_enabled {
         let module_section = build_module_section(lepus_source, cfg);
@@ -1259,6 +1260,10 @@ TARGET / MODE
                                    完整内容始终保存到 runs/<stamp>/attempt_N/reasoning.txt
   --runtime-context <on|off>       注入运行时事实（时间/OS/工具链/stdout 编码）+ 必须 UTF-8、
                                    不许降级语言的硬指令（config: prompts.runtime_context）
+
+ANALYSIS
+  config: symbols.enabled          高级认字先生：名字绑定 + 作用域解析（不记类型），
+                                   注入绑定表并拦截重复声明；关闭则退回纯词法+文法门禁
 
 MODEL / GENERATION
   --config <file>   config.toml 路径（默认 ./config.toml，env NL2PY_CONFIG）
