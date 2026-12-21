@@ -10,6 +10,7 @@ use crate::config::Config;
 use anyhow::{Context, Result};
 
 /// Read the system prompt configured for the active target.
+/// - cfg：配置，由此决定提示词路径。返回文件内容；读取失败时返回带路径的 Err。
 pub fn system_prompt(cfg: &Config) -> Result<String> {
     let path = cfg.system_prompt_path();
     std::fs::read_to_string(path)
@@ -22,6 +23,8 @@ pub fn system_prompt(cfg: &Config) -> Result<String> {
 /// 分区（prompt-cache friendly）：
 ///   - 稳定区：系统提示词 + std::core API 摘要（所有请求相同，命中 context cache）；
 ///   - 不稳定区：用户消息（源码 + Token 流 + import 模块 + 可见符号）。
+/// - cfg：配置；request：用户请求正文；bare：基线模式（无系统提示词，只发原文）。
+/// 返回消息列表；读取系统提示词失败时返回 Err。
 pub fn build_messages(cfg: &Config, request: &str, bare: bool) -> Result<Vec<Message>> {
     if bare {
         return Ok(vec![Message::user(request.to_string())]);
@@ -48,6 +51,7 @@ pub fn build_messages(cfg: &Config, request: &str, bare: bool) -> Result<Vec<Mes
 
 /// Flatten the conversation into a single text file (for inspection and for
 /// sub-agents that play the role of the model under test).
+/// - messages：消息列表。返回拼接后的文本。
 pub fn flatten(messages: &[Message]) -> String {
     let mut out = String::new();
     for m in messages {
@@ -63,6 +67,7 @@ pub fn flatten(messages: &[Message]) -> String {
 
 /// Rough token estimate: ASCII ~4 chars per token, non-ASCII ~1 token per char
 /// (same heuristic as ai-companion's `estimate_tokens`).
+/// - text：待估算文本。返回估算的整数 token 数。
 pub fn estimate_tokens(text: &str) -> usize {
     let mut n = 0usize;
     let mut ascii_run = 0usize;
@@ -77,6 +82,7 @@ pub fn estimate_tokens(text: &str) -> usize {
     n + (ascii_run + 3) / 4
 }
 
+/// 估算消息列表的 token 数：每条正文估算值 + 4（角色等固定开销）。
 pub fn estimate_messages_tokens(messages: &[Message]) -> usize {
     messages.iter().map(|m| estimate_tokens(&m.content) + 4).sum()
 }
@@ -86,19 +92,23 @@ pub fn estimate_messages_tokens(messages: &[Message]) -> usize {
 ///
 /// The initial exchange (system prompt if any + the original user request) is
 /// never dropped. Returns `true` when at least one turn was removed.
+/// - messages：就地裁剪的消息列表；context_window：上下文窗口；reserve_output：为输出预留的 token。
 pub fn trim_context(messages: &mut Vec<Message>, context_window: u32, reserve_output: u32) -> bool {
     if context_window == 0 || messages.is_empty() {
         return false;
     }
+    // 预算 = 窗口 - 预留输出；预留过大导致非正时退回整个窗口。
     let budget = {
         let b = context_window.saturating_sub(reserve_output) as usize;
         if b == 0 { context_window as usize } else { b }
     };
     // Pinned prefix: system (optional) + first user request.
+    // 固定前缀 = system（可选）+ 首条 user 请求，永不裁剪。
     let base = if messages[0].role == Role::System && messages.len() >= 2 { 2 } else { 1 };
     let mut trimmed = false;
     while estimate_messages_tokens(messages) > budget && messages.len() > base + 2 {
         // Drop the oldest repair turn: assistant reply followed by feedback.
+        // 一轮修复 = assistant 回复 + user 反馈，成对删除。
         messages.drain(base..base + 2);
         trimmed = true;
     }
@@ -109,16 +119,19 @@ pub fn trim_context(messages: &mut Vec<Message>, context_window: u32, reserve_ou
 mod tests {
     use super::*;
 
+    /// 测试辅助：用指定角色与正文构造一条消息。
     fn msg(role: Role, content: &str) -> Message {
         Message { role, content: content.to_string() }
     }
 
+    /// 测试：ASCII 与非 ASCII 文本的 token 估算量级正确。
     #[test]
     fn token_estimate_basics() {
         assert!(estimate_tokens("hello world") >= 2);
         assert!(estimate_tokens("你好世界") >= 4);
     }
 
+    /// 测试：超预算时裁掉最早轮次且保留固定前缀。
     #[test]
     fn trims_oldest_turns_but_keeps_prefix() {
         let mut msgs = vec![
@@ -139,6 +152,7 @@ mod tests {
         assert!(msgs[3].content.starts_with('d'));
     }
 
+    /// 测试：窗口为 0 或预算充足时不裁剪。
     #[test]
     fn no_trim_when_within_budget_or_disabled() {
         let mut msgs = vec![msg(Role::User, "request"), msg(Role::Assistant, "x"), msg(Role::User, "y")];

@@ -19,6 +19,11 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 
 def main() -> int:
+    """启动 OpenAI 兼容的 mock HTTP 服务。
+
+    按调用次数依次返回 --replies 中的回复（最后一条重复），把每次请求体追加到
+    --log，并用 --state 文件累计调用次数。返回退出码 0。
+    """
     ap = argparse.ArgumentParser()
     ap.add_argument("--port", type=int, default=18080)
     ap.add_argument("--replies", required=True, help="JSON file: list of assistant text replies")
@@ -31,10 +36,16 @@ def main() -> int:
     state_file = args.state or (args.log + ".count")
 
     class Handler(BaseHTTPRequestHandler):
+        """处理 /chat/completions 的请求处理器。"""
         def log_message(self, fmt, *a):  # silence default stderr logging
+            """屏蔽 http.server 默认的 stderr 访问日志。"""
             pass
 
         def do_POST(self):
+            """处理 POST：记录请求体，按调用序号取回复并返回 OpenAI 风格 JSON。
+
+            路径不匹配返回 404；请求体无法解析时以 {"_raw": ...} 记录。
+            """
             if not self.path.rstrip("/").endswith("/chat/completions"):
                 self.send_response(404)
                 self.end_headers()
@@ -49,12 +60,14 @@ def main() -> int:
             with open(args.log, "a", encoding="utf-8") as lf:
                 lf.write(json.dumps(body, ensure_ascii=False) + "\n")
 
+            # 用独立状态文件跨请求累计调用次数。
             count = 0
             try:
                 with open(state_file, "r", encoding="utf-8") as sf:
                     count = int(sf.read().strip() or "0")
             except Exception:
                 count = 0
+            # 最后一次回复反复使用，保证长对话不会越界。
             reply = replies[min(count, len(replies) - 1)]
             with open(state_file, "w", encoding="utf-8") as sf:
                 sf.write(str(count + 1))

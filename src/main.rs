@@ -34,6 +34,7 @@ const CASES_JSON: &str = include_str!("../tests/cases.json");
 // 参数解析
 // ---------------------------------------------------------------------------
 
+/// 解析后的命令行参数：带值选项、布尔开关与位置参数。
 struct Args {
     flags: HashMap<String, String>,
     bools: HashSet<String>,
@@ -41,6 +42,7 @@ struct Args {
 }
 
 impl Args {
+    /// 解析 argv：支持 -o/-h、`--key=value`、`--key value`、布尔开关与位置参数。
     fn parse(raw: &[String]) -> Self {
         let mut flags = HashMap::new();
         let mut bools = HashSet::new();
@@ -73,6 +75,7 @@ impl Args {
         }
         Self { flags, bools, positional }
     }
+    /// 判断是否设置了某个布尔开关。
     fn has(&self, name: &str) -> bool {
         self.bools.contains(name)
     }
@@ -82,6 +85,7 @@ impl Args {
 // 数据模型
 // ---------------------------------------------------------------------------
 
+/// 一个评测用例：id、Lepus 源码、标准输入与期望输出。
 #[derive(Deserialize, Clone)]
 struct Case {
     id: String,
@@ -92,10 +96,12 @@ struct Case {
     expected_stdout: String,
 }
 
+/// 从内嵌的 tests/cases.json 载入全部用例；JSON 非法时 panic。
 fn load_cases() -> Vec<Case> {
     serde_json::from_str(CASES_JSON).expect("tests/cases.json must be valid")
 }
 
+/// 按逗号分隔的 id 列表筛选用例；only 为 None 时返回全部。
 fn select_cases(all: &[Case], only: Option<&str>) -> Vec<Case> {
     match only {
         None => all.to_vec(),
@@ -106,6 +112,7 @@ fn select_cases(all: &[Case], only: Option<&str>) -> Vec<Case> {
     }
 }
 
+/// 单次尝试记录：状态、耗时、token、测试统计等（写入 summary.json）。
 #[derive(Serialize, Deserialize, Clone, Default)]
 struct AttemptRecord {
     attempt: u32,
@@ -125,6 +132,7 @@ struct AttemptRecord {
     self_test_pass: Option<bool>,
 }
 
+/// 单条 AI 生成测试的运行结果。
 #[derive(Serialize, Deserialize, Clone, Default)]
 struct TestOutcome {
     name: String,
@@ -137,6 +145,7 @@ struct TestOutcome {
     reason: String,
 }
 
+/// 一个用例的完整评测结果，可序列化为 summary.json。
 #[derive(Serialize, Deserialize, Clone, Default)]
 struct CaseResult {
     id: String,
@@ -178,6 +187,7 @@ struct CaseResult {
     timestamp: String,
 }
 
+/// 一次回复的校验结果：构建、运行、测试与失败原因。
 #[derive(Clone, Default)]
 struct Evaluation {
     pass: bool,
@@ -193,6 +203,7 @@ struct Evaluation {
 }
 
 impl Evaluation {
+    /// 返回通过的 AI 生成测试数量。
     fn tests_passed(&self) -> usize {
         self.tests.iter().filter(|t| t.pass).count()
     }
@@ -202,6 +213,7 @@ impl Evaluation {
 // helpers
 // ---------------------------------------------------------------------------
 
+/// 依配置构造 OpenAI 兼容客户端。
 fn make_client(cfg: &Config) -> Result<Client> {
     Client::new(
         &cfg.base_url,
@@ -214,22 +226,27 @@ fn make_client(cfg: &Config) -> Result<Client> {
     )
 }
 
+/// 返回 `backend/mode` 的短描述，用于日志。
 fn target_desc(cfg: &Config) -> String {
     format!("{}/{}", cfg.backend.name(), cfg.mode.name())
 }
 
+/// 返回项目根目录（委托给 config 模块）。
 fn project_root() -> PathBuf {
     config::project_root()
 }
 
+/// 当前 Unix 时间戳（秒），获取失败时返回 0。
 fn now_unix() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
 }
 
+/// 当前 Unix 时间戳（毫秒），获取失败时返回 0。
 fn now_millis() -> u128 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0)
 }
 
+/// 按字符截断字符串，超长时追加 `...[truncated]`。
 fn truncate(s: &str, max_chars: usize) -> String {
     let mut out: String = s.chars().take(max_chars).collect();
     if s.chars().count() > max_chars {
@@ -272,6 +289,7 @@ fn print_reasoning(reasoning: &str, full: bool, path: &Path) {
     println!("  --- /AI thinking ---");
 }
 
+/// 把前端诊断拼成编译器风格的错误说明。
 fn frontend_error_message(diags: &[Diagnostic]) -> String {
     let mut s = String::new();
     s.push_str("Lepus 前端文法检查未通过，未向 AI 发起请求：\n");
@@ -483,6 +501,9 @@ async fn run_case_compiler(
 // 校验流水线
 // ---------------------------------------------------------------------------
 
+/// 判定运行结果：依次检查错误、超时、退出码、期望输出。
+/// - r：运行结果；expected：期望 stdout（None 表示不比对）。
+/// 返回 (是否通过, 状态串, 原因串)。
 fn judge_main_run(r: &RunOutcome, expected: Option<&str>) -> (bool, String, String) {
     if let Some(err) = &r.error {
         return (false, "exec_error".into(), err.clone());
@@ -544,6 +565,8 @@ async fn evaluate_direct(
 }
 
 /// 代码后端（rust/python）：提取 -> 构建 -> 内嵌 self-test -> AI tests -> 主运行/比对。
+/// - cfg：配置；raw：AI 回复；adir：本轮产物目录；
+/// - expected：期望 stdout；oracle_stdin：主运行的标准输入。返回 Evaluation。
 async fn evaluate_code(
     cfg: &Config,
     raw: &str,
@@ -667,6 +690,7 @@ async fn evaluate_code(
     ev
 }
 
+/// 按后端分派：direct 走 evaluate_direct，其余走 evaluate_code。
 async fn evaluate(cfg: &Config, raw: &str, adir: &Path, expected: Option<&str>, oracle_stdin: &str) -> Evaluation {
     if cfg.backend == Backend::Direct {
         evaluate_direct(cfg, raw, adir, expected).await
@@ -804,6 +828,8 @@ fn build_feedback(
 // 单个用例（走真实 API，含自动纠错）
 // ---------------------------------------------------------------------------
 
+/// 走真实 API 跑单个用例：前端门禁 -> 生成 -> 校验 -> 失败反馈纠错。
+/// 返回 CaseResult；前端错误记录在结果里而不抛异常。
 async fn run_case_api(
     client: &Client,
     cfg: &Config,
@@ -854,10 +880,12 @@ async fn run_case_api(
     let mut final_status = String::from("not_run");
     let mut final_reason = String::new();
     let mut final_ev = Evaluation::default();
+    // 记录整个用例过程中是否发生过上下文裁剪。
     let mut any_trimmed = false;
 
     for attempt in 1..=total_attempts {
         attempts = attempt;
+    // 尝试循环：首次生成 + 失败反馈后的自动纠错。
         let adir = out_dir.join(format!("attempt_{attempt}"));
         let _ = std::fs::create_dir_all(&adir);
 
@@ -940,6 +968,7 @@ async fn run_case_api(
 
     if attempts > 0 {
         let last = out_dir.join(format!("attempt_{attempts}"));
+        // 把最后一轮关键产物复制到用例根目录，便于快速查看。
         for f in ["response.txt", "reasoning.txt", "feedback.txt", "tests.json", "tests_report.json", "stdout.txt", "stderr.txt", "compile.log"] {
             let src = last.join(f);
             if src.exists() {
@@ -948,6 +977,7 @@ async fn run_case_api(
         }
     }
 
+    // 非 API 错误且用尽次数才算“纠错耗尽”。
     let repair_exhausted = !final_pass && final_status != "api_error" && attempts >= total_attempts;
 
     Ok(CaseResult {
@@ -995,6 +1025,7 @@ async fn run_case_api(
 // 单个用例（外部回复，单次，无纠错）
 // ---------------------------------------------------------------------------
 
+/// 校验外部给定的回复文件：单次、无纠错，构造 CaseResult。
 async fn run_case_external(
     cfg: &Config,
     case: &Case,
@@ -1101,6 +1132,7 @@ async fn run_case_external(
 // reporting
 // ---------------------------------------------------------------------------
 
+/// 表格单元格：通过数/总数；无 tests 块时显示 `-`。
 fn tests_cell(r: &CaseResult) -> String {
     if r.tests_total == 0 && !r.has_tests_block {
         "-".to_string()
@@ -1109,6 +1141,7 @@ fn tests_cell(r: &CaseResult) -> String {
     }
 }
 
+/// 表格单元格：内嵌自测结果 ok / FAIL / `-`。
 fn self_test_cell(r: &CaseResult) -> String {
     match r.self_test_pass {
         Some(true) => "ok".to_string(),
@@ -1117,6 +1150,7 @@ fn self_test_cell(r: &CaseResult) -> String {
     }
 }
 
+/// 把一轮评测结果写入 summary.json 与 summary.md。
 fn write_round(
     round_dir: &Path,
     round: &str,
@@ -1192,6 +1226,7 @@ fn write_round(
     Ok(())
 }
 
+/// 在终端打印一轮评测的汇总表与未通过用例。
 fn print_round(round: &str, round_dir: &Path, cfg: &Config, results: &[CaseResult]) {
     let total = results.len();
     let first_pass = results.iter().filter(|r| r.first_attempt_pass).count();
@@ -1232,6 +1267,7 @@ fn print_round(round: &str, round_dir: &Path, cfg: &Config, results: &[CaseResul
 // commands
 // ---------------------------------------------------------------------------
 
+/// 返回命令行帮助文本。
 fn usage() -> &'static str {
     "Haresay — Lepus 源码 -> 前端词法/文法检查 -> Token -> AI -> 目标后端 -> 校验/自动纠错
 
@@ -1280,6 +1316,7 @@ ENVIRONMENT
 "
 }
 
+/// 从 `--file` / `--text` / `--case` / 位置参数中取得 Lepus 源码。
 fn source_from_args(args: &Args) -> Result<String> {
     if let Some(path) = args.flags.get("file") {
         return std::fs::read_to_string(path)
@@ -1302,6 +1339,7 @@ fn source_from_args(args: &Args) -> Result<String> {
     bail!("missing Lepus source: pass a .lep file with --file, or source with --text / --case")
 }
 
+/// 返回一行配置摘要，用于日志。
 fn config_summary(cfg: &Config) -> String {
     format!(
         "model={} target={} thinking={} max_tokens={} context_window={} attempts={} (1+{} retries)",
@@ -1311,6 +1349,7 @@ fn config_summary(cfg: &Config) -> String {
     )
 }
 
+/// 转译单个 Lepus 程序：前端门禁 -> 生成 -> 校验 -> 自动纠错。
 async fn cmd_run(args: &Args) -> Result<()> {
     let source = source_from_args(args)?;
     let cfg = config::load(&args.flags)?;
@@ -1362,6 +1401,7 @@ async fn cmd_run(args: &Args) -> Result<()> {
     for attempt in 1..=total_attempts {
         let adir = dir.join(format!("attempt_{attempt}"));
         std::fs::create_dir_all(&adir)?;
+        // 接近上下文窗口时裁掉最早的修复轮次。
         let trimmed = prompt::trim_context(&mut messages, cfg.context_window, cfg.max_tokens);
         if trimmed {
             println!("  (context window reached: oldest repair turns trimmed)");
@@ -1443,12 +1483,14 @@ async fn cmd_run(args: &Args) -> Result<()> {
     }
 }
 
+/// 统计目录下 `attempt_*` 子目录数量。
 fn count_attempt_dirs(dir: &Path) -> usize {
     std::fs::read_dir(dir)
         .map(|rd| rd.filter_map(|e| e.ok()).filter(|e| e.file_name().to_string_lossy().starts_with("attempt_")).count())
         .unwrap_or(0)
 }
 
+/// 批量评测：对所有（或 --only 指定）用例调用 API 并写报告。
 async fn cmd_eval(args: &Args) -> Result<()> {
     let cfg = config::load(&args.flags)?;
     let _ = prompt::system_prompt(&cfg)?;
@@ -1492,6 +1534,7 @@ async fn cmd_eval(args: &Args) -> Result<()> {
     Ok(())
 }
 
+/// 校验外部回复：支持 --dir 批量或 --case/--response 单个，并写报告。
 async fn cmd_verify(args: &Args) -> Result<()> {
     let cfg = config::load(&args.flags)?;
     let _ = prompt::system_prompt(&cfg)?;
@@ -1537,6 +1580,7 @@ async fn cmd_verify(args: &Args) -> Result<()> {
     Ok(())
 }
 
+/// 校验单个回复文件与期望 stdout，打印详细结果。
 async fn cmd_check(args: &Args) -> Result<()> {
     let cfg = config::load(&args.flags)?;
     let resp = args.flags.get("response").ok_or_else(|| anyhow!("check needs --response <file>"))?;
@@ -1568,11 +1612,13 @@ async fn cmd_check(args: &Args) -> Result<()> {
     Ok(())
 }
 
+/// 判断参数是否为存在的 `.lep` 文件（用于拖拽场景）。
 fn is_lepus_file(arg: &str) -> bool {
     let p = Path::new(arg);
     arg.to_ascii_lowercase().ends_with(".lep") && p.is_file()
 }
 
+/// 命令分派入口：解析参数并调用对应命令处理函数。
 async fn real_main() -> Result<()> {
     let raw: Vec<String> = std::env::args().skip(1).collect();
     if raw.is_empty() {
@@ -1652,6 +1698,7 @@ async fn real_main() -> Result<()> {
     }
 }
 
+/// 程序入口：运行 real_main，出错时打印并返回退出码 1。
 #[tokio::main]
 async fn main() {
     if let Err(e) = real_main().await {
@@ -1664,6 +1711,7 @@ async fn main() {
 mod smoke_tests {
     use super::*;
 
+    /// 测试：前端门禁先拦截文法错误，合法源码能生成用户消息。
     #[test]
     fn frontend_gates_then_prepares() {
         let good = "fn main() { int64 x = 1; println(\"x\"); }";

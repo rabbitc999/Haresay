@@ -22,6 +22,7 @@ use crate::lepus_frontend::{Token, TokenKind};
 // 数据模型
 // ---------------------------------------------------------------------------
 
+/// 诊断级别：Error 会拦截请求，Warning 只随绑定表发给 AI 参考。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Severity {
     Error,
@@ -29,6 +30,7 @@ pub enum Severity {
 }
 
 impl Severity {
+    /// 返回级别的小写标签（error / warning）。
     pub fn label(self) -> &'static str {
         match self {
             Severity::Error => "error",
@@ -37,6 +39,7 @@ impl Severity {
     }
 }
 
+/// 符号分析诊断：行号、列号、级别与消息。
 #[derive(Clone, Debug)]
 pub struct SymbolDiagnostic {
     pub line: usize,
@@ -46,11 +49,13 @@ pub struct SymbolDiagnostic {
 }
 
 impl SymbolDiagnostic {
+    /// 渲染为 `lepus:行:列: 级别: 消息`。
     pub fn render(&self) -> String {
         format!("lepus:{}:{}: {}: {}", self.line, self.col, self.severity.label(), self.message)
     }
 }
 
+/// 符号类别：函数、形参、局部变量、全局变量、类型名。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SymbolKind {
     Function,
@@ -61,6 +66,7 @@ pub enum SymbolKind {
 }
 
 impl SymbolKind {
+    /// 返回类别短标签（fn / param / local / global / type）。
     pub fn label(self) -> &'static str {
         match self {
             SymbolKind::Function => "fn",
@@ -72,6 +78,7 @@ impl SymbolKind {
     }
 }
 
+/// 一个符号声明：id、名字、类别、所属作用域/owner、位置与形参序号。
 #[derive(Clone, Debug)]
 pub struct Symbol {
     pub id: usize,
@@ -97,6 +104,7 @@ impl Symbol {
     }
 }
 
+/// 绑定类别：声明、引用、未解析、成员、路径段、内建。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BindingKind {
     Declaration,
@@ -108,6 +116,7 @@ pub enum BindingKind {
 }
 
 impl BindingKind {
+    /// 返回绑定类别标签。
     pub fn label(self) -> &'static str {
         match self {
             BindingKind::Declaration => "declaration",
@@ -120,6 +129,7 @@ impl BindingKind {
     }
 }
 
+/// 一次标识符出现与它指向的符号（若有）。
 #[derive(Clone, Debug)]
 pub struct Binding {
     /// 该标识符在词法 Token 流中的位置（供将来做精确诊断 / 高亮）。
@@ -132,6 +142,7 @@ pub struct Binding {
     pub kind: BindingKind,
 }
 
+/// 符号分析结果：符号表、绑定表、诊断列表与降级标记。
 #[derive(Clone, Debug, Default)]
 pub struct SymbolTable {
     pub symbols: Vec<Symbol>,
@@ -145,6 +156,7 @@ pub struct SymbolTable {
 // 作用域
 // ---------------------------------------------------------------------------
 
+/// 作用域类别：全局、函数、控制头、普通块。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ScopeKind {
     Global,
@@ -155,6 +167,7 @@ enum ScopeKind {
     Block,
 }
 
+/// 一个作用域：父作用域、类别、owner 与内部符号 id 列表。
 struct Scope {
     #[allow(dead_code)]
     id: usize,
@@ -180,6 +193,7 @@ const BUILTINS: &[&str] = &[
     "main", "Result", "Option", "Some", "None", "Ok", "Err", "range", "cmp",
 ];
 
+/// 判断名字是否命中内建符号白名单。
 fn is_builtin(name: &str) -> bool {
     BUILTINS.contains(&name)
 }
@@ -188,6 +202,7 @@ fn is_builtin(name: &str) -> bool {
 // 分析器
 // ---------------------------------------------------------------------------
 
+/// 符号分析器：持有 Token 流、符号表、作用域栈与若干状态机标志。
 struct Analyzer<'a> {
     tokens: &'a [Token],
     table: SymbolTable,
@@ -206,6 +221,7 @@ struct Analyzer<'a> {
 }
 
 impl<'a> Analyzer<'a> {
+    /// 创建分析器并压入全局作用域（id 0），所有状态机标志初始为关闭。
     fn new(tokens: &'a [Token]) -> Self {
         let global = Scope {
             id: 0,
@@ -229,14 +245,17 @@ impl<'a> Analyzer<'a> {
         }
     }
 
+    /// 返回栈顶作用域 id。
     fn current_scope(&self) -> usize {
         *self.stack.last().unwrap_or(&0)
     }
 
+    /// 返回当前作用域的 owner 名字（来自函数/类型声明）。
     fn current_owner(&self) -> String {
         self.scopes[self.current_scope()].owner.clone()
     }
 
+    /// 压入新作用域：以当前作用域为父，分配递增 id。
     fn push_scope(&mut self, kind: ScopeKind, owner: String) {
         let id = self.scopes.len();
         let parent = Some(self.current_scope());
@@ -244,6 +263,7 @@ impl<'a> Analyzer<'a> {
         self.stack.push(id);
     }
 
+    /// 弹出栈顶作用域，至少保留全局作用域。
     fn pop_scope(&mut self) {
         if self.stack.len() > 1 {
             self.stack.pop();
@@ -262,6 +282,7 @@ impl<'a> Analyzer<'a> {
         col: usize,
         param_index: Option<usize>,
     ) -> usize {
+        // 只在同一作用域查重；外层同名视为遮蔽而非错误。
         let dup = self.scopes[scope]
             .symbols
             .iter()
@@ -273,6 +294,7 @@ impl<'a> Analyzer<'a> {
             let (pl, pc) = (self.table.symbols[prev].line, self.table.symbols[prev].col);
             let both_value = matches!(pk, SymbolKind::Local | SymbolKind::Parameter)
                 && matches!(kind, SymbolKind::Local | SymbolKind::Parameter);
+            // 同类值重复声明 = 确定错误。
             if both_value && pk == kind {
                 self.table.diagnostics.push(SymbolDiagnostic {
                     line,
@@ -280,6 +302,7 @@ impl<'a> Analyzer<'a> {
                     severity: Severity::Error,
                     message: format!("同一作用域内重复声明 `{}`（首次声明在 {}:{}）", name, pl, pc),
                 });
+            // 跨类别的值声明视为遮蔽，只报 Warning。
             } else if both_value {
                 self.table.diagnostics.push(SymbolDiagnostic {
                     line,
@@ -316,6 +339,7 @@ impl<'a> Analyzer<'a> {
 
     /// 从当前作用域向外查找名字；找不到则按内建 / 未解析处理。
     fn resolve(&mut self, token_index: usize, name: String, line: usize, col: usize) {
+        // 由内向外逐层查找，直到全局作用域。
         let mut found = None;
         let mut cur = self.current_scope();
         loop {
@@ -387,10 +411,12 @@ impl<'a> Analyzer<'a> {
         });
     }
 
+    /// 取有效 Token 序列第 k 项的词素；越界返回 None。
     fn text_at(&self, sig: &[usize], k: usize) -> Option<&str> {
         sig.get(k).map(|&i| self.tokens[i].text.as_str())
     }
 
+    /// 取有效 Token 序列第 k 项的类别；越界返回 None。
     fn kind_at(&self, sig: &[usize], k: usize) -> Option<TokenKind> {
         sig.get(k).map(|&i| self.tokens[i].kind)
     }
@@ -417,6 +443,7 @@ impl<'a> Analyzer<'a> {
         k
     }
 
+    /// 主循环：遍历有效 Token，按类别分派声明/引用/作用域切换。
     fn run(&mut self) {
         // 只遍历有效 token（去掉注释与 EOF），便于判断前驱 / 后继。
         let sig: Vec<usize> = self
@@ -436,6 +463,7 @@ impl<'a> Analyzer<'a> {
             let (line, col) = (tok.line, tok.col);
 
             // 非标识符会清掉「跳过下一个标识符」的标记。
+            // 非标识符会中断“跳过下一个标识符”的状态。
             if kind != TokenKind::Ident {
                 self.skip_next_ident = false;
             }
@@ -598,6 +626,7 @@ impl<'a> Analyzer<'a> {
                 }
                 TokenKind::Punct => match text.as_str() {
                     "{" => {
+                        // 函数体的 {：开 Function 作用域并登记形参为符号。
                         if self.awaiting_fn_body {
                             let owner = self.fn_name.clone().unwrap_or_else(|| "anonymous".to_string());
                             self.push_scope(ScopeKind::Function, owner.clone());
@@ -648,7 +677,9 @@ impl<'a> Analyzer<'a> {
 }
 
 /// 对词法 Token 流做符号与作用域分析。
+/// - tokens：前端产出的 Token 流。返回 SymbolTable；含宏语法时整体降级返回空表。
 pub fn analyze(tokens: &[Token]) -> SymbolTable {
+    // 含宏语法时整体降级：展开前无法可靠识别符号。
     if tokens.iter().any(|t| t.kind == TokenKind::Macro) {
         return SymbolTable { degraded: true, ..Default::default() };
     }
@@ -657,7 +688,8 @@ pub fn analyze(tokens: &[Token]) -> SymbolTable {
     analyzer.table
 }
 
-/// 把绑定表渲染成发给 AI 的提示词段落。降级或空表时返回空串。
+/// 把绑定表渲染成发给 AI 的提示词段落（声明表 + 引用绑定 + 诊断）。
+/// - table：符号分析结果。降级或空表时返回空串。
 pub fn render_bindings(table: &SymbolTable) -> String {
     if table.degraded || table.symbols.is_empty() {
         return String::new();
@@ -710,16 +742,19 @@ mod tests {
     use super::*;
     use crate::lepus_frontend::lex;
 
+    /// 测试辅助：词法分析 + 符号分析，并断言词法无错误。
     fn table(src: &str) -> SymbolTable {
         let (tokens, errs) = lex(src);
         assert!(errs.is_empty(), "lex errors: {:?}", errs);
         analyze(&tokens)
     }
 
+    /// 测试辅助：按行号与名字查找某个非声明绑定。
     fn binding_at<'a>(t: &'a SymbolTable, line: usize, name: &str) -> Option<&'a Binding> {
         t.bindings.iter().find(|b| b.line == line && b.name == name && b.kind != BindingKind::Declaration)
     }
 
+    /// 测试：函数形参遮蔽全局同名变量。
     #[test]
     fn parameter_shadows_global() {
         let t = table("int64 x = 1;\nfn f(int64 x) {\n  int64 y = x + 1;\n}\n");
@@ -730,6 +765,7 @@ mod tests {
         assert_ne!(use_x.symbol, Some(global_x.id));
     }
 
+    /// 测试：泛型、成员访问与内建符号不报未解析。
     #[test]
     fn generic_and_member_and_builtin_are_not_unresolved() {
         let t = table("fn f() {\n  List<String> parts = input();\n  parts.split(\" \");\n  println(parts);\n}\n");
@@ -738,6 +774,7 @@ mod tests {
         assert!(t.symbols.iter().any(|s| s.name == "parts" && s.kind == SymbolKind::Local));
     }
 
+    /// 测试：多个循环可复用同名循环变量。
     #[test]
     fn loop_variables_may_reuse_name() {
         // 真实 Lepus 样例常见：同一函数多个 for 复用 `i`，循环变量作用域仅限循环。
@@ -747,6 +784,7 @@ mod tests {
             "循环变量不应触发重复声明: {:?}", t.diagnostics);
     }
 
+    /// 测试：形参重名报 Error。
     #[test]
     fn duplicate_parameter_is_error() {
         let t = table("fn f(int64 a, int64 a) { return a; }\n");
@@ -754,12 +792,14 @@ mod tests {
             && d.message.contains("形参重名")));
     }
 
+    /// 测试：同作用域局部变量重复声明报 Error。
     #[test]
     fn duplicate_local_is_error() {
         let t = table("fn f() {\n  int64 x = 1;\n  int64 x = 2;\n}\n");
         assert!(t.diagnostics.iter().any(|d| d.severity == Severity::Error));
     }
 
+    /// 测试：未声明使用只报 Warning，不阻塞。
     #[test]
     fn undeclared_use_is_warning_only() {
         let t = table("fn f() {\n  return mysteryName;\n}\n");
@@ -767,6 +807,7 @@ mod tests {
         assert!(!t.diagnostics.iter().any(|d| d.severity == Severity::Error));
     }
 
+    /// 测试：含宏语法的源码整体降级。
     #[test]
     fn macro_source_degrades() {
         let t = table("$replace DOUBLE(x) ((x) + (x))\nfn main() { println(format(\"{}\", $DOUBLE(21))); }\n");
@@ -775,6 +816,7 @@ mod tests {
         assert!(t.diagnostics.is_empty());
     }
 
+    /// 测试：类型强转不被误判为变量声明。
     #[test]
     fn cast_is_not_a_declaration() {
         let t = table("fn main() {\n  String line = input();\n  int64 a = (int64)line;\n}\n");

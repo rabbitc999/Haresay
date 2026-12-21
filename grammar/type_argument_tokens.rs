@@ -6,6 +6,7 @@
 
 if tokens.is_empty() { return; }
 
+// 类型片段上下文里放宽泛型名判定。
 let type_fragment = tokens[0].kind == TOKEN_MACRO_PARSE_TYPE;
 
 // 扫描源码中声明的本地类型名（struct/enum/trait/opcode/type 后紧跟的名字）。
@@ -19,6 +20,7 @@ for i in 1..tokens.len() {
         local_types.insert(tokens[i].text.clone());
     }
 }
+// 保守近似：大写开头或已声明的类型名视为泛型名。
 let is_generic_name = |name: &str| -> bool {
     if name.is_empty() { return false; }
     let first = name.as_bytes()[0];
@@ -31,6 +33,7 @@ let mut open = 1usize;
 while open < tokens.len() {
     if tokens[open].kind != TOKEN_LT { open += 1; continue; }
     let name = tokens[open - 1].clone();
+    // cast / 宏名 / fn 后的 < 不当作模板实参边界。
     let plain_outer = name.kind == TOKEN_CAST_KW || name.kind == TOKEN_MACRO_NAME || name.kind == TOKEN_FN;
     if !plain_outer {
         if (name.kind != TOKEN_VARIABLE && name.kind != TOKEN_COPY) || name.text.is_empty() {
@@ -44,6 +47,7 @@ while open < tokens.len() {
         }
     }
 
+    // 已消费一个 <，从深度 1 开始找配对的 >。
     let mut depth = 1usize;
     let mut rounds = 0i32;
     let mut squares = 0i32;
@@ -63,6 +67,7 @@ while open < tokens.len() {
         if kind == TOKEN_LPAREN { rounds += 1; }
         if kind == TOKEN_LBRACKET { squares += 1; }
         if (kind == TOKEN_RPAREN && { rounds -= 1; rounds < 0 }) || (kind == TOKEN_RBRACKET && { squares -= 1; squares < 0 }) { break; }
+        // fn 模板参数里的 = 是默认值，不构成边界。
         if kind == TOKEN_ASSIGN && depth == 1 && name.kind == TOKEN_FN { close += 1; continue; }
         let is_boundary = matches!(kind,
             TOKEN_SEMI | TOKEN_LBRACE | TOKEN_RBRACE | TOKEN_ASSIGN | TOKEN_PLUS | TOKEN_SLASH
@@ -84,6 +89,7 @@ while open < tokens.len() {
         } else if kind == TOKEN_GT {
             if !plain_outer || depth != 1 { tokens[index].kind = TOKEN_TYPE_ARGS_END; }
             depth = depth.saturating_sub(1);
+        // >= / >> / >>= 可能被词法器合并，需拆回 > 与 =。
         } else if kind == TOKEN_GE || kind == TOKEN_SHR || kind == TOKEN_SHR_ASSIGN {
             let original = kind;
             let part = |kind: i32, text: &str, delta: u32| {
@@ -108,6 +114,7 @@ while open < tokens.len() {
 }
 
 // 拆分结果从后往前插入，避免搬动后续 Token。
+// 从后往前插入，避免前面的插入改变后续下标。
 splits.sort_by_key(|(index, _)| std::cmp::Reverse(*index));
 for (index, token) in splits {
     tokens.insert(index + 1, token);
@@ -148,6 +155,7 @@ while index < tokens.len() {
     if explicitly_mutable && index < 2 { index += 1; continue; }
     let base_index = index - if explicitly_mutable { 2 } else { 1 };
     let base_kind = tokens[base_index].kind;
+    // 基础类型/类型参数后的 * 是裸指针后缀，不是乘法。
     let is_type_star = matches!(base_kind,
         TOKEN_RAW_STAR | TOKEN_TYPE_ARGS_END | TOKEN_INT8 | TOKEN_INT16 | TOKEN_INT32 | TOKEN_INT64
         | TOKEN_UINT8 | TOKEN_UINT16 | TOKEN_UINT32 | TOKEN_UINT64 | TOKEN_FLOAT32 | TOKEN_FLOAT64

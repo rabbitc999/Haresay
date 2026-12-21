@@ -8,12 +8,14 @@
 use crate::config::{Backend, Mode};
 use serde::{Deserialize, Serialize};
 
+/// 一个产物源文件：相对路径 + 代码正文。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CodeFile {
     pub path: String,
     pub code: String,
 }
 
+/// 一条测试：名称、标准输入、期望标准输出。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct TestSpec {
     #[serde(default)]
@@ -23,6 +25,7 @@ pub struct TestSpec {
     pub expected_stdout: String,
 }
 
+/// 提取结果：源文件、测试列表以及是否含 tests 块。
 #[derive(Debug, Clone)]
 pub struct ExtractedProgram {
     pub files: Vec<CodeFile>,
@@ -36,6 +39,7 @@ pub struct DirectOutput {
     pub stdout: String,
 }
 
+/// 解析出的原始围栏块：info 首词、语言、可选路径与正文。
 #[derive(Debug, Clone)]
 struct RawBlock {
     info_first: String,
@@ -44,7 +48,9 @@ struct RawBlock {
     body: String,
 }
 
+/// 从围栏 info 首词识别后端语言；不认识返回 None。
 fn block_lang(token: &str) -> Option<Backend> {
+    // 标签大小写不敏感。
     let t = token.to_ascii_lowercase();
     if t.contains("rust") || t == "rs" {
         Some(Backend::Rust)
@@ -55,6 +61,7 @@ fn block_lang(token: &str) -> Option<Backend> {
     }
 }
 
+/// 返回各后端的默认入口文件路径；direct 无文件产物，返回空串。
 fn default_entry(backend: Backend) -> &'static str {
     match backend {
         Backend::Rust => "src/main.rs",
@@ -63,6 +70,7 @@ fn default_entry(backend: Backend) -> &'static str {
     }
 }
 
+/// 判断 info 首词是否为 tests 块标签（兼容多种常见写法）。
 fn is_tests_tag(token: &str) -> bool {
     matches!(
         token.to_ascii_lowercase().as_str(),
@@ -70,6 +78,7 @@ fn is_tests_tag(token: &str) -> bool {
     )
 }
 
+/// 判断 info 首词是否为非代码标签，避免把 JSON/文本误当源码。
 fn is_non_code_tag(token: &str) -> bool {
     matches!(
         token.to_ascii_lowercase().as_str(),
@@ -78,8 +87,10 @@ fn is_non_code_tag(token: &str) -> bool {
     )
 }
 
+/// 扫描全文 ``` 围栏块，解析语言/路径标签并收集非空正文。
 fn parse_blocks(raw: &str) -> Vec<RawBlock> {
     let text = raw.replace("\r\n", "\n").replace('\r', "\n");
+    // 统一换行，避免 CRLF 残留干扰围栏匹配。
     let lines: Vec<&str> = text.split('\n').collect();
     let mut blocks = Vec::new();
     let mut i = 0;
@@ -90,6 +101,7 @@ fn parse_blocks(raw: &str) -> Vec<RawBlock> {
             let mut tokens = info.split_whitespace();
             let first = tokens.next().unwrap_or("").trim_matches(|c| c == '"' || c == '\'').to_string();
             let lang = block_lang(&first);
+            // 路径标签：含 . 或 / 且不含 =，兼容引号/逗号包裹。
             let path = tokens
                 .map(|t| t.trim_matches(|c| c == '"' || c == '\'' || c == ','))
                 .find(|t| !t.is_empty() && (t.contains('.') || t.contains('/')) && !t.contains('='))
@@ -107,6 +119,7 @@ fn parse_blocks(raw: &str) -> Vec<RawBlock> {
                 j += 1;
             }
             let body = body.trim_matches('\n').to_string();
+            // 空块直接丢弃，避免被误判为代码。
             if !body.trim().is_empty() {
                 blocks.push(RawBlock { info_first: first, lang, path, body });
             }
@@ -118,16 +131,19 @@ fn parse_blocks(raw: &str) -> Vec<RawBlock> {
     blocks
 }
 
+/// 校验并规范化相对路径：拒绝绝对路径、盘符、`..` 与非法字符，防止写出项目目录。
 fn safe_relative_path(path: &str) -> Result<String, String> {
     let p = path.replace('\\', "/");
     let p = p.trim();
     if p.is_empty() {
         return Err("empty file path".to_string());
     }
+    // 拒绝 Unix 绝对路径与 Windows 盘符。
     if p.starts_with('/') || p.contains(':') {
         return Err(format!("file path `{p}` must be relative (no drive letter, no leading `/`)"));
     }
     let parts: Vec<&str> = p.split('/').filter(|s| !s.is_empty() && *s != ".").collect();
+    // 拒绝目录穿越，所有产物必须留在项目目录内。
     if parts.is_empty() || parts.iter().any(|s| *s == "..") {
         return Err(format!("file path `{p}` must stay inside the project (no `..`)"));
     }
@@ -139,6 +155,9 @@ fn safe_relative_path(path: &str) -> Result<String, String> {
     Ok(parts.join("/"))
 }
 
+/// 解析 tests 块的 JSON 数组。
+/// - body：块正文；min_tests / max_tests：用例数量上下界。
+/// 返回测试列表；JSON 非法或数量越界时返回 (状态, 原因)。
 fn parse_tests_block(body: &str, min_tests: usize, max_tests: usize) -> Result<Vec<TestSpec>, (String, String)> {
     let mut tests: Vec<TestSpec> = serde_json::from_str(body).map_err(|e| {
         (
@@ -158,6 +177,7 @@ fn parse_tests_block(body: &str, min_tests: usize, max_tests: usize) -> Result<V
             format!("the ```tests block has {} test(s); at most {} are allowed", tests.len(), max_tests),
         ));
     }
+    // 缺失名字时按序号补 `test N`，保证报告可读。
     for (i, t) in tests.iter_mut().enumerate() {
         if t.name.trim().is_empty() {
             t.name = format!("test {}", i + 1);
@@ -167,6 +187,10 @@ fn parse_tests_block(body: &str, min_tests: usize, max_tests: usize) -> Result<V
 }
 
 /// 提取 rust/python 代码块 + tests。
+/// - raw：AI 原始回复；backend / mode：目标后端与单文件/工程模式；
+/// - min_project_files：工程模式最少文件数；tests_required：是否必须有 tests 块；
+/// - min_tests / max_tests：用例数量上下界。
+/// 返回 ExtractedProgram；格式不符时返回 (状态, 原因)。
 pub fn extract_program(
     raw: &str,
     backend: Backend,
@@ -199,6 +223,7 @@ pub fn extract_program(
         (parse_tests_block(&test_blocks[0].body, min_tests, max_tests)?, true)
     };
 
+    // 排除 tests 与非代码标签，只保留目标后端或未标注语言的块。
     let candidates: Vec<&RawBlock> = blocks
         .iter()
         .filter(|b| !is_tests_tag(&b.info_first) && !is_non_code_tag(&b.info_first))
@@ -221,6 +246,7 @@ pub fn extract_program(
                 .unwrap_or(candidates[0]);
             vec![CodeFile { path: default_entry(backend).to_string(), code: chosen.body.clone() }]
         }
+        // 工程模式：每个块都要带相对路径，重复路径后写覆盖前写。
         Mode::Project => {
             let entry = default_entry(backend);
             let mut out: Vec<CodeFile> = Vec::new();
@@ -273,6 +299,7 @@ pub fn extract_program(
 }
 
 /// 提取 direct 后端的 stdout：优先取 ```text/```output/```stdout/``` 块，否则取整段文本。
+/// - raw：AI 原始回复。返回 DirectOutput；完全无内容时返回 no_result 错误。
 pub fn extract_direct(raw: &str) -> Result<DirectOutput, (String, String)> {
     let text = raw.replace("\r\n", "\n").replace('\r', "\n");
     let lines: Vec<&str> = text.split('\n').collect();
@@ -314,6 +341,7 @@ mod tests {
 
     const GOOD_TESTS: &str = "```tests\n[{\"name\":\"a\",\"stdin\":\"\",\"expected_stdout\":\"1\"},{\"name\":\"b\",\"stdin\":\"\",\"expected_stdout\":\"2\"}]\n```";
 
+    /// 测试：单个 rust 代码块 + tests 块能正确提取。
     #[test]
     fn single_rust_block_plus_tests() {
         let raw = format!("```rust\nfn main() {{}}\n```\n{GOOD_TESTS}");
@@ -323,6 +351,7 @@ mod tests {
         assert_eq!(p.tests.len(), 2);
     }
 
+    /// 测试：单个 python 代码块能正确提取。
     #[test]
     fn single_python_block_plus_tests() {
         let raw = format!("```python\nprint(1)\n```\n{GOOD_TESTS}");
@@ -330,6 +359,7 @@ mod tests {
         assert_eq!(p.files[0].path, "main.py");
     }
 
+    /// 测试：语言标签与目标后端不符时返回 no_code。
     #[test]
     fn wrong_backend_is_no_code() {
         let raw = format!("```python\nprint(1)\n```\n{GOOD_TESTS}");
@@ -337,18 +367,21 @@ mod tests {
         assert_eq!(err.0, "no_code");
     }
 
+    /// 测试：direct 模式优先取围栏中的输出。
     #[test]
     fn direct_extracts_fenced_output() {
         let out = extract_direct("结果如下：\n```text\n5050\n```\n").unwrap();
         assert_eq!(out.stdout, "5050");
     }
 
+    /// 测试：direct 模式无围栏时取整段纯文本。
     #[test]
     fn direct_extracts_plain_text() {
         let out = extract_direct("5050\n").unwrap();
         assert_eq!(out.stdout, "5050");
     }
 
+    /// 测试：工程模式多文件 rust 代码块能正确提取。
     #[test]
     fn project_multifile_rust_with_tests() {
         let raw = format!(

@@ -12,7 +12,7 @@
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
-/// 一个已加载的模块。
+/// 已加载模块：名字、源码、来源路径与顶层可见符号。
 #[derive(Clone, Debug)]
 pub struct Module {
     pub name: String,
@@ -23,7 +23,9 @@ pub struct Module {
 
 /// 从源码里解析 `import X::Y;` 声明（参考原工程 lepus_module.hpp 的 directive）。
 /// 去掉注释与字符串内容后按分号切分，只认行首的 `import <module-path>;`。
+/// - source：Lepus 源码。返回模块路径列表；注释与字符串里的 import 会被忽略。
 pub fn parse_imports(source: &str) -> Vec<String> {
+    // 先屏蔽注释与字符串，避免其中的 `import` 被误认。
     let visible = mask_comments_and_strings(source);
     let mut out = Vec::new();
     for stmt in visible.split(';') {
@@ -40,7 +42,7 @@ pub fn parse_imports(source: &str) -> Vec<String> {
     out
 }
 
-/// 从源码里解析 `module X::Y;` 声明。
+/// 从源码里解析 `module X::Y;` 声明，返回模块路径或 None。
 #[allow(dead_code)] // 供将来校验模块名与 import 匹配
 pub fn parse_module_name(source: &str) -> Option<String> {
     let visible = mask_comments_and_strings(source);
@@ -58,7 +60,7 @@ pub fn parse_module_name(source: &str) -> Option<String> {
     None
 }
 
-/// 模块路径：`a` / `a::b` / `std::core`，每段是标识符。
+/// 校验模块路径：`a` / `a::b` / `std::core`，每段必须是合法标识符。
 fn is_module_path(s: &str) -> bool {
     if s.is_empty() { return false; }
     s.split("::").all(|part| {
@@ -77,6 +79,7 @@ fn mask_comments_and_strings(source: &str) -> String {
     let mut out = chars.clone();
     let mut i = 0;
     let n = chars.len();
+    // 用空格替换原字符，保持长度与行列不变。
     while i < n {
         if chars[i] == '/' && i + 1 < n && chars[i + 1] == '/' {
             while i < n && chars[i] != '\n' { out[i] = ' '; i += 1; }
@@ -107,9 +110,11 @@ fn mask_comments_and_strings(source: &str) -> String {
 
 /// 提取模块顶层可见符号（函数/类型/opcode/trait/全局变量/宏）。
 /// 只取顶层（花括号深度 0）的声明，且跳过 `__` 开头的内部符号。
+/// - source：模块源码。返回排序去重后的符号名列表；只取花括号深度 0 的声明。
 pub fn extract_symbols(source: &str) -> Vec<String> {
     let visible = mask_comments_and_strings(source);
     let mut syms = BTreeSet::new();
+    // 只取花括号深度为 0 的顶层声明。
     let mut depth = 0i32;
     let lines: Vec<&str> = visible.lines().collect();
     for line in lines {
@@ -151,10 +156,12 @@ fn declaration_name(line: &str) -> Option<String> {
     if clean.is_empty() { None } else { Some(clean) }
 }
 
+/// 判断是否为声明关键字（fn/struct/enum/trait/interface/opcode/type）。
 fn is_decl_keyword(s: &str) -> bool {
     matches!(s, "fn" | "struct" | "enum" | "trait" | "interface" | "opcode" | "type")
 }
 
+/// 判断是否为内建类型名，或大写开头的自定义类型名。
 fn is_type_name(s: &str) -> bool {
     matches!(s,
         "int8" | "int16" | "int32" | "int64" | "uint8" | "uint16" | "uint32" | "uint64"
@@ -173,7 +180,7 @@ pub fn module_file_candidates(name: &str) -> Vec<PathBuf> {
     ]
 }
 
-/// 在搜索路径里定位模块文件。
+/// 在搜索路径里定位模块文件，返回第一个存在的候选路径。
 pub fn locate_module(name: &str, search_dirs: &[PathBuf]) -> Option<PathBuf> {
     for dir in search_dirs {
         for cand in module_file_candidates(name) {
@@ -184,7 +191,7 @@ pub fn locate_module(name: &str, search_dirs: &[PathBuf]) -> Option<PathBuf> {
     None
 }
 
-/// 加载一个模块：读源码 + 提取符号。
+/// 加载一个模块：读源码 + 提取顶层可见符号；读文件失败时按空源码处理。
 pub fn load_module(name: &str, path: &Path) -> Module {
     let source = std::fs::read_to_string(path).unwrap_or_default();
     let symbols = extract_symbols(&source);
@@ -195,6 +202,7 @@ pub fn load_module(name: &str, path: &Path) -> Module {
 mod tests {
     use super::*;
 
+    /// 测试：能解析 import 且忽略注释中的假 import。
     #[test]
     fn parses_imports() {
         let src = "import std::core;\nimport a::b;\n// import fake;\nfn main() {}\n";
@@ -204,11 +212,13 @@ mod tests {
         assert!(!imports.iter().any(|s| s.contains("fake")));
     }
 
+    /// 测试：能解析 module 声明。
     #[test]
     fn parses_module_name() {
         assert_eq!(parse_module_name("module a::b;\nfn main() {}"), Some("a::b".to_string()));
     }
 
+    /// 测试：能提取顶层符号并跳过双下划线内部符号。
     #[test]
     fn extracts_symbols() {
         let src = "module m;\nfn foo() {}\nstruct Bar { int64 x; }\nunsafe fn __internal() {}\n";

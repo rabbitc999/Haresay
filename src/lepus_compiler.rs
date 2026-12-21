@@ -14,6 +14,7 @@ use std::time::Duration;
 const SOURCE_FILE: &str = "lepus_input.lep";
 
 /// 编译器是否可用：路径非空且可执行文件存在（绝对路径或相对路径均检查）。
+/// - cfg：全局配置，读取 `lepus` 字段。返回是否可用。
 pub fn is_configured(cfg: &Config) -> bool {
     if cfg.lepus.trim().is_empty() {
         return false;
@@ -26,6 +27,7 @@ pub fn is_configured(cfg: &Config) -> bool {
     which(&cfg.lepus).is_some()
 }
 
+/// 类 which 的浅查找：不含路径分隔符时按 PATHEXT/PATH 逐目录探测可执行文件。
 fn which(name: &str) -> Option<std::path::PathBuf> {
     if name.contains(std::path::MAIN_SEPARATOR) || name.contains('/') {
         return None;
@@ -54,9 +56,11 @@ fn which(name: &str) -> Option<std::path::PathBuf> {
 
 /// 运行真实编译器执行源码，返回其退出码 / stdout / stderr / 超时状态。
 ///
-/// - 未配置编译器路径时返回 `error`，不抛异常；
+/// - cfg：配置（编译器路径、运行超时）；source：Lepus 源码；
+/// - stdin_data：透传给编译器的标准输入；workdir：临时工作目录。
 /// - 源码写入 `workdir/lepus_input.lep`，以 `lepus run <file>` 调用，stdin 透传；
 /// - 超时用 `[generation].timeout_secs`。
+/// 未配置编译器路径、建目录或写文件失败时在 RunOutcome.error 中返回原因，不抛异常。
 pub async fn run(
     cfg: &Config,
     source: &str,
@@ -78,6 +82,7 @@ pub async fn run(
             ..Default::default()
         };
     }
+    // 统一写固定文件名，编译器入口总是 lepus_input.lep。
     let src_path = workdir.join(SOURCE_FILE);
     if let Err(e) = std::fs::write(&src_path, source) {
         return RunOutcome {
@@ -85,9 +90,11 @@ pub async fn run(
             ..Default::default()
         };
     }
+    // 额外留一份便于人工排查输入。
     let _ = std::fs::write(workdir.join("compiler_input.lep"), source);
 
     let mut cmd = tokio::process::Command::new(&cfg.lepus);
+    // 统一工具链入口：lepus run <file>。
     cmd.arg("run").arg(&src_path).current_dir(workdir);
     let (code, stdout, stderr, timed_out, err) = crate::runner::capture_with_timeout(
         cmd,
@@ -99,7 +106,8 @@ pub async fn run(
 }
 
 /// 把编译器输出拼成发给 AI 的参考段（不稳定区，随源码变化）。
-/// 编译器未配置或启动失败时返回空串，不阻塞翻译。
+/// - run：编译器运行结果；cfg：配置（当前仅用于签名兼容）。
+/// 返回 Markdown 参考段；编译器未配置或启动失败时返回失败说明，不阻塞翻译。
 pub fn reference_section(run: &RunOutcome, cfg: &Config) -> String {
     if let Some(e) = &run.error {
         return format!(
@@ -121,6 +129,7 @@ pub fn reference_section(run: &RunOutcome, cfg: &Config) -> String {
         s.push_str(run.stderr.trim_end());
         s.push_str("\n```\n");
     }
+    // cfg 目前不参与参考段内容，仅保留参数以兼容调用方。
     let _ = cfg;
     s
 }
@@ -129,6 +138,7 @@ pub fn reference_section(run: &RunOutcome, cfg: &Config) -> String {
 mod tests {
     use super::*;
 
+    /// 测试：清空编译器路径后 is_configured 应为 false。
     #[test]
     fn unconfigured_compiler_returns_error() {
         let mut cfg = crate::config::load(&std::collections::HashMap::new()).unwrap();
@@ -136,6 +146,7 @@ mod tests {
         assert!(!is_configured(&cfg));
     }
 
+    /// 测试：参考段应包含编译器 stdout 与 ground truth 标记。
     #[test]
     fn reference_section_includes_stdout() {
         let cfg = crate::config::load(&std::collections::HashMap::new()).unwrap();

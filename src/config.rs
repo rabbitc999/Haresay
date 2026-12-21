@@ -24,7 +24,7 @@ pub const HARD_MAX_ATTEMPTS: u32 = 10;
 pub const DEFAULT_API_TIMEOUT_SECS: u64 = 180;
 pub const DEFAULT_RUN_TIMEOUT_SECS: u64 = 15;
 
-/// 目标后端：AI 把 Lepus 转成什么。
+/// 目标后端：AI 把 Lepus 转成什么（rust / python / direct）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Backend {
     Rust,
@@ -33,6 +33,8 @@ pub enum Backend {
 }
 
 impl Backend {
+    /// 解析后端名字符串（别名：rs / py / stdout / output / result）。
+    /// - s：配置或命令行中的名字。返回 Backend；无法识别时返回 Err。
     pub fn parse(s: &str) -> Result<Self> {
         match s.trim().to_ascii_lowercase().as_str() {
             "rust" | "rs" => Ok(Self::Rust),
@@ -41,6 +43,7 @@ impl Backend {
             other => Err(anyhow!("unsupported backend `{other}` (expected rust, python or direct)")),
         }
     }
+    /// 返回后端的规范名称（用于日志与报告）。
     pub fn name(self) -> &'static str {
         match self {
             Self::Rust => "rust",
@@ -48,7 +51,7 @@ impl Backend {
             Self::Direct => "direct",
         }
     }
-    /// AI 输出代码块的语言标签（direct 无代码块）。
+    /// AI 输出代码块的语言标签（direct 无代码块，返回 text）。
     pub fn output_name(self) -> &'static str {
         match self {
             Self::Rust => "rust",
@@ -58,6 +61,7 @@ impl Backend {
     }
 }
 
+/// 产物组织模式：单文件（Single）或多文件工程（Project）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mode {
     Single,
@@ -65,6 +69,8 @@ pub enum Mode {
 }
 
 impl Mode {
+    /// 解析模式名字符串（别名：single-file / one / multi / multi-file / engineering）。
+    /// - s：配置或命令行中的名字。返回 Mode；无法识别时返回 Err。
     pub fn parse(s: &str) -> Result<Self> {
         match s.trim().to_ascii_lowercase().as_str() {
             "single" | "single-file" | "one" => Ok(Self::Single),
@@ -72,6 +78,7 @@ impl Mode {
             other => Err(anyhow!("unsupported mode `{other}` (expected single or project)")),
         }
     }
+    /// 返回模式的规范名称（用于日志与报告）。
     pub fn name(self) -> &'static str {
         match self {
             Self::Single => "single",
@@ -142,6 +149,7 @@ impl Config {
             Backend::Direct => "",
         }
     }
+    /// 按 (后端, 模式) 选择当前生效的系统提示词路径；direct 固定用 prompt_direct。
     pub fn system_prompt_path(&self) -> &PathBuf {
         match (self.backend, self.mode) {
             (Backend::Rust, Mode::Single) => &self.prompt_rust_single,
@@ -151,6 +159,7 @@ impl Config {
             (Backend::Direct, _) => &self.prompt_direct,
         }
     }
+    /// 返回掩码后的 API key（仅显示字符数），避免日志泄露密钥。
     pub fn masked_key(&self) -> String {
         if self.api_key.is_empty() {
             "(empty)".to_string()
@@ -166,6 +175,7 @@ impl Config {
 
 #[derive(Deserialize, Default)]
 #[serde(default)]
+/// 与 config.toml 对应的 raw schema；所有字段可选，以区分“未设置”。
 struct FileConfig {
     api: FileApi,
     generation: FileGeneration,
@@ -178,12 +188,14 @@ struct FileConfig {
 
 #[derive(Deserialize, Default)]
 #[serde(default)]
+/// [symbols] 段：是否启用符号与作用域分析。
 struct FileSymbols {
     enabled: Option<bool>,
 }
 
 #[derive(Deserialize, Default)]
 #[serde(default)]
+/// [modules] 段：模块系统开关、core API 摘要路径与搜索路径。
 struct FileModules {
     enabled: Option<bool>,
     core_api: Option<String>,
@@ -192,6 +204,7 @@ struct FileModules {
 
 #[derive(Deserialize, Default)]
 #[serde(default)]
+/// [api] 段：端点、密钥、模型、温度、token 上限等。
 struct FileApi {
     base_url: Option<String>,
     api_key: Option<String>,
@@ -205,6 +218,7 @@ struct FileApi {
 
 #[derive(Deserialize, Default)]
 #[serde(default)]
+/// [generation] 段：纠错次数与运行超时。
 struct FileGeneration {
     max_retries: Option<u32>,
     timeout_secs: Option<u64>,
@@ -212,6 +226,7 @@ struct FileGeneration {
 
 #[derive(Deserialize, Default)]
 #[serde(default)]
+/// [target] 段：目标后端、模式、工具链路径与编译器路径。
 struct FileTarget {
     /// 兼容旧配置：若设置 language 则给出明确迁移提示。
     language: Option<String>,
@@ -226,6 +241,7 @@ struct FileTarget {
 
 #[derive(Deserialize, Default)]
 #[serde(default)]
+/// [tests] 段：tests 块要求与数量上下界。
 struct FileTests {
     required: Option<bool>,
     min_tests: Option<usize>,
@@ -235,6 +251,7 @@ struct FileTests {
 
 #[derive(Deserialize, Default)]
 #[serde(default)]
+/// [prompts] 段：各目标的系统提示词路径与运行时上下文开关。
 struct FilePrompts {
     rust_single: Option<String>,
     rust_project: Option<String>,
@@ -248,6 +265,7 @@ struct FilePrompts {
 // loading
 // ---------------------------------------------------------------------------
 
+/// 构造内置默认配置（优先级最低的一层）。
 pub(crate) fn default_config() -> Config {
     Config {
         base_url: "https://api.deepseek.com".to_string(),
@@ -286,6 +304,7 @@ pub(crate) fn default_config() -> Config {
     }
 }
 
+/// 返回项目根目录：优先取 NL2PY_HOME，否则取编译时清单目录。
 pub fn project_root() -> PathBuf {
     if let Ok(p) = std::env::var("NL2PY_HOME") {
         return PathBuf::from(p);
@@ -293,12 +312,16 @@ pub fn project_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
 }
 
+/// 读取环境变量并过滤掉空串/全空白，返回 None 表示未设置。
 fn env_nonempty(name: &str) -> Option<String> {
     std::env::var(name).ok().filter(|v| !v.trim().is_empty())
 }
 
+/// 把 1/true/on/yes/enabled 与 0/false/off/no/disabled 解析为布尔值。
+/// - s：待解析文本。返回 bool；其他取值返回 Err。
 fn parse_bool(s: &str) -> Result<bool> {
     match s.trim().to_ascii_lowercase().as_str() {
+        // 兼容数字、布尔与开关等多种写法。
         "1" | "true" | "on" | "yes" | "enabled" => Ok(true),
         "0" | "false" | "off" | "no" | "disabled" => Ok(false),
         other => Err(anyhow!("invalid boolean `{other}` (expected on/off or true/false)")),
@@ -306,6 +329,7 @@ fn parse_bool(s: &str) -> Result<bool> {
 }
 
 /// 从默认值、环境变量、`config.toml` 和命令行参数解析配置。
+/// - flags：命令行参数键值表。返回 Config；读文件/解析 TOML/非法取值时返回 Err。
 pub fn load(flags: &HashMap<String, String>) -> Result<Config> {
     let mut c = default_config();
 
@@ -324,6 +348,7 @@ pub fn load(flags: &HashMap<String, String>) -> Result<Config> {
         }
     }
 
+    // 配置文件路径：--config > NL2PY_CONFIG > 项目根 config.toml。
     let cfg_path: Option<PathBuf> = flags
         .get("config")
         .filter(|s| !s.is_empty())
@@ -360,11 +385,13 @@ pub fn load(flags: &HashMap<String, String>) -> Result<Config> {
         }
     }
     for p in &mut c.module_paths {
+        // 相对路径统一相对配置文件目录解析。
         if p.is_relative() {
             *p = dir.join(&*p);
         }
     }
 
+    // 最终兜底：仍无密钥时尝试从 ai-companion 配置继承。
     if c.api_key.trim().is_empty() {
         if let Some(key) = env_nonempty("AI_REPLY_API_KEY") {
             c.api_key = key;
@@ -375,6 +402,8 @@ pub fn load(flags: &HashMap<String, String>) -> Result<Config> {
     Ok(c)
 }
 
+/// 把 config.toml 的内容覆盖到配置上（仅覆盖显式设置的字段）。
+/// - c：待更新的配置；f：解析后的 raw schema。返回 Err 表示存在非法/废弃字段。
 fn apply_file_config(c: &mut Config, f: FileConfig) -> Result<()> {
     let a = f.api;
     if let Some(v) = a.base_url {
@@ -410,6 +439,7 @@ fn apply_file_config(c: &mut Config, f: FileConfig) -> Result<()> {
 
     let g = f.generation;
     if let Some(v) = g.max_retries {
+        // 总机会数不得超过硬上限。
         if v as u64 + 1 > HARD_MAX_ATTEMPTS as u64 {
             return Err(anyhow!(
                 "generation.max_retries = {v} is too large (total chances must be <= {HARD_MAX_ATTEMPTS})"
@@ -436,6 +466,7 @@ fn apply_file_config(c: &mut Config, f: FileConfig) -> Result<()> {
     }
 
     let t = f.target;
+    // 旧字段 language 已废弃，直接给出迁移提示。
     if t.language.is_some() {
         return Err(anyhow!(
             "target.language is obsolete: this build always reads Lepus source. Use target.backend = \"rust\" | \"python\" | \"direct\""
@@ -515,6 +546,8 @@ fn apply_file_config(c: &mut Config, f: FileConfig) -> Result<()> {
     Ok(())
 }
 
+/// 把命令行参数覆盖到配置上（最高优先级）。
+/// - c：待更新的配置；flags：参数键值表。返回 Err 表示数值/布尔/枚举非法。
 fn apply_flags(c: &mut Config, flags: &HashMap<String, String>) -> Result<()> {
     let get = |k: &str| flags.get(k).map(|s| s.trim()).filter(|s| !s.is_empty());
     if let Some(v) = get("base-url") {
@@ -553,6 +586,7 @@ fn apply_flags(c: &mut Config, flags: &HashMap<String, String>) -> Result<()> {
         let r: u32 = v.parse().map_err(|_| anyhow!("invalid --max-retries `{v}`"))?;
         c.max_retries = r;
     }
+    // --max-attempts 是总机会数，换算成重试次数。
     if let Some(v) = get("max-attempts") {
         let a: u32 = v.parse().map_err(|_| anyhow!("invalid --max-attempts `{v}`"))?;
         c.max_retries = a.saturating_sub(1);
@@ -627,6 +661,8 @@ pub fn render_toml(c: &Config) -> String {
 // ai-companion fallback
 // ---------------------------------------------------------------------------
 
+/// 尝试从相邻的 ai-companion/cli/config.toml 继承 API 配置。
+/// 返回 (base_url, api_key, model, temperature)；找不到返回 None。
 fn load_ai_companion_config() -> Option<(String, String, String, f64)> {
     let mut candidates: Vec<PathBuf> = Vec::new();
     candidates.push(project_root().join("..").join("ai-companion").join("cli").join("config.toml"));
@@ -641,6 +677,8 @@ fn load_ai_companion_config() -> Option<(String, String, String, f64)> {
     None
 }
 
+/// 从 TOML 文本中手工提取 [api] 段（无需 toml 依赖的轻量兜底）。
+/// - text：配置文件全文。返回四元组；缺少 base_url 或 key 时返回 None。
 fn parse_api_section(text: &str) -> Option<(String, String, String, f64)> {
     let mut in_api = false;
     let mut base = None;
@@ -680,6 +718,7 @@ fn parse_api_section(text: &str) -> Option<(String, String, String, f64)> {
 mod tests {
     use super::*;
 
+    /// 测试：布尔值与后端/模式枚举的别名解析。
     #[test]
     fn bool_and_enum_parsing() {
         assert!(parse_bool("on").unwrap());
@@ -691,6 +730,7 @@ mod tests {
         assert_eq!(Mode::parse("multi-file").unwrap(), Mode::Project);
     }
 
+    /// 测试：文件配置覆盖默认值，机会数计算正确。
     #[test]
     fn file_config_overrides_and_attempts() {
         let mut c = default_config();
@@ -720,6 +760,7 @@ mod tests {
         assert_eq!(c.entry_file(), "main.py");
     }
 
+    /// 测试：编译器路径可从文件与命令行设置。
     #[test]
     fn lepus_compiler_path_config() {
         let mut c = default_config();
@@ -736,6 +777,7 @@ mod tests {
         assert!(rendered.contains("lepus ="));
     }
 
+    /// 测试：token 上限被夹到模型允许的最大值。
     #[test]
     fn token_limits_are_clamped_to_deepseek_max() {
         let mut c = default_config();
@@ -748,6 +790,7 @@ mod tests {
         assert_eq!(default_config().max_tokens, 393_216);
     }
 
+    /// 测试：废弃的 target.language 字段会被拒绝。
     #[test]
     fn obsolete_language_field_is_rejected() {
         let mut c = default_config();

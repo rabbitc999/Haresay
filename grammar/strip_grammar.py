@@ -13,6 +13,8 @@ from pathlib import Path
 
 
 def strip_actions(text: str) -> str:
+    # 字符串与注释按原样/等量换行保留；动作内花括号按深度配对，
+    # 保证只删除语义动作而不破坏文法结构。
     """把产生式里的 { ... } 语义动作替换为空（支持嵌套花括号）。"""
     out = []
     i = 0
@@ -68,6 +70,10 @@ def strip_actions(text: str) -> str:
 
 
 def main():
+    """读取两份官方 Lepus 文法，剥离 C++ 专属内容并生成纯语法检查文法。
+
+    argv[1:4] 依次为 lepus.gram、lepus_token.gram、输出路径；无返回值。
+    """
     gram_path, token_path, out_path = map(Path, sys.argv[1:4])
     token_text = token_path.read_text(encoding='utf-8')
     gram_text = gram_path.read_text(encoding='utf-8')

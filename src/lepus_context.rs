@@ -13,7 +13,7 @@ use crate::config::Config;
 use std::sync::OnceLock;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-/// 收集运行时事实为 `label: value` 对，按展示顺序。
+/// 收集运行时事实为 `label: value` 对，按展示顺序返回。
 pub fn collect() -> Vec<(String, String)> {
     let mut out: Vec<(String, String)> = Vec::new();
 
@@ -50,7 +50,8 @@ pub fn collect() -> Vec<(String, String)> {
 }
 
 /// Render the unstable section as Markdown to append to the system prompt.
-/// 受 `[prompts].runtime_context` 开关控制。
+/// - cfg：配置，受 `[prompts].runtime_context` 开关控制。
+/// 返回渲染文本；关闭开关或无事实时返回空串。
 pub fn render(cfg: &Config) -> String {
     if !cfg.runtime_context {
         return String::new();
@@ -96,6 +97,7 @@ pub fn render(cfg: &Config) -> String {
 
 /// Versions of the toolchains the generated code will actually run on.
 /// Probed once per process and cached (config is fixed for a session).
+/// - cfg：配置中的工具链路径。返回 (标签, 版本) 列表。
 fn toolchain_facts(cfg: &Config) -> Vec<(String, String)> {
     static CACHE: OnceLock<Vec<(String, String)>> = OnceLock::new();
     CACHE
@@ -119,6 +121,7 @@ fn toolchain_facts(cfg: &Config) -> Vec<(String, String)> {
 
 /// Run `<program> <args>` and return its first non-empty stdout/stderr line.
 /// Best-effort: any failure (missing binary, non-zero exit, timeout) -> None.
+/// - program：可执行文件路径；args：参数（通常是 --version）。
 fn tool_version(program: &str, args: &[&str]) -> Option<String> {
     use std::io::Read;
     use std::time::{Duration, Instant};
@@ -130,6 +133,7 @@ fn tool_version(program: &str, args: &[&str]) -> Option<String> {
         .spawn()
         .ok()?;
 
+    // 版本探测最多 3 秒，避免拖慢请求。
     let deadline = Instant::now() + Duration::from_secs(3);
     let status = loop {
         match child.try_wait() {
@@ -167,7 +171,7 @@ fn tool_version(program: &str, args: &[&str]) -> Option<String> {
         .map(|l| l.chars().take(120).collect())
 }
 
-/// Current time as `YYYY-MM-DD HH:MM:SS UTC` (no chrono dependency).
+/// 返回 `YYYY-MM-DD HH:MM:SS UTC` 格式的当前时间，不依赖 chrono。
 fn utc_now() -> String {
     let secs = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -184,9 +188,11 @@ fn utc_now() -> String {
     )
 }
 
-/// Howard Hinnant's days-from-civil inverse: days since 1970-01-01 -> (year, month, day).
+/// Howard Hinnant 的 days-from-civil 逆运算：1970-01-01 起的天数 -> (年, 月, 日)。
 fn civil_from_days(z: i64) -> (i64, i64, i64) {
+    // 719468：民用日历原点偏移，使 3 月起月份编号连续。
     let z = z + 719_468;
+    // 400 年 = 146097 天，用整除定位纪元。
     let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
     let doe = z - era * 146_097;
     let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
@@ -198,6 +204,7 @@ fn civil_from_days(z: i64) -> (i64, i64, i64) {
     (if m <= 2 { y + 1 } else { y }, m, d)
 }
 
+/// 把 std::env::consts::OS 映射为可读的系统名。
 fn os_name() -> String {
     match std::env::consts::OS {
         "windows" => "Windows".to_string(),
@@ -211,12 +218,14 @@ fn os_name() -> String {
 /// This is the single most common cause of "printed the right text but captured
 /// output is mojibake": on Windows Python/Rust write using the console code page
 /// (e.g. cp936/GBK) while the harness decodes stdout as UTF-8.
+/// Windows 用 cmd /C chcp 查代码页，其他系统查 locale 环境变量；探测不到返回 None。
 fn stdout_encoding() -> Option<String> {
     if let Some(v) = first_nonempty(&["PYTHONIOENCODING"]) {
         return Some(format!("{v} (PYTHONIOENCODING)"));
     }
     if cfg!(windows) {
         // `chcp` is a cmd built-in (not a standalone exe), so spawn via cmd /C.
+        // chcp 是 cmd 内建命令，必须经 cmd /C 调用。
         let out = std::process::Command::new("cmd").args(["/C", "chcp"]).output().ok()?;
         let text = String::from_utf8_lossy(&out.stdout);
         let cp = text
@@ -238,6 +247,7 @@ fn stdout_encoding() -> Option<String> {
             if v.is_empty() || v == "C" || v == "POSIX" {
                 continue;
             }
+            // 从 LANG=zh_CN.UTF-8 中提取 . 后的字符集。
             let charset = v
                 .rsplit('.')
                 .next()
@@ -249,6 +259,7 @@ fn stdout_encoding() -> Option<String> {
     None
 }
 
+/// 依次读取环境变量，返回第一个非空值（已去首尾空白）。
 fn first_nonempty(names: &[&str]) -> Option<String> {
     names
         .iter()
@@ -261,6 +272,7 @@ fn first_nonempty(names: &[&str]) -> Option<String> {
 mod tests {
     use super::*;
 
+    /// 测试：时间戳格式（长度、分隔符、UTC 后缀）正确。
     #[test]
     fn utc_now_has_expected_shape() {
         let ts = utc_now();
@@ -269,6 +281,7 @@ mod tests {
         assert!(ts.ends_with("UTC"), "timestamp = {ts}");
     }
 
+    /// 测试：收集的事实包含时间、OS 与 stdout 编码。
     #[test]
     fn collect_has_core_facts() {
         let facts = collect();
@@ -278,6 +291,7 @@ mod tests {
         assert!(keys.contains(&"Program stdout encoding"), "facts = {facts:?}");
     }
 
+    /// 测试：开启时渲染文本包含编码与禁止降级语言的硬指令。
     #[test]
     fn render_mentions_encoding_and_no_downgrade_when_on() {
         let mut cfg = crate::config::default_config();
@@ -289,6 +303,7 @@ mod tests {
         assert!(text.contains("fix the encoding instead"), "render = {text}");
     }
 
+    /// 测试：关闭时渲染为空串。
     #[test]
     fn render_empty_when_disabled() {
         let mut cfg = crate::config::default_config();
@@ -296,6 +311,7 @@ mod tests {
         assert!(render(&cfg).is_empty());
     }
 
+    /// 测试：不存在的工具版本探测优雅返回 None。
     #[test]
     fn tool_version_degrades_to_none() {
         assert!(tool_version("definitely-not-a-real-tool-xyz", &["--version"]).is_none());

@@ -15,6 +15,7 @@ use std::fmt::Write as _;
 // 数据模型
 // ---------------------------------------------------------------------------
 
+/// 词法 Token 类别。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TokenKind {
     Keyword,
@@ -33,6 +34,7 @@ pub enum TokenKind {
 }
 
 impl TokenKind {
+    /// 返回该类别的短标签（KW/TYPE/IDENT/...），用于 Token 流渲染。
     pub fn label(self) -> &'static str {
         match self {
             TokenKind::Keyword => "KW",
@@ -52,6 +54,7 @@ impl TokenKind {
     }
 }
 
+/// 一个词法 Token：类别、词素与行列位置。
 #[derive(Clone, Debug)]
 pub struct Token {
     pub kind: TokenKind,
@@ -60,6 +63,7 @@ pub struct Token {
     pub col: usize,
 }
 
+/// 编译风格诊断：行号、列号与消息。
 #[derive(Clone, Debug)]
 pub struct Diagnostic {
     pub line: usize,
@@ -68,11 +72,13 @@ pub struct Diagnostic {
 }
 
 impl Diagnostic {
+    /// 渲染为 `lepus:行:列: error: 消息`。
     pub fn render(&self) -> String {
         format!("lepus:{}:{}: error: {}", self.line, self.col, self.message)
     }
 }
 
+/// 前端成功输出：Token 流、行列统计与符号表。
 #[derive(Clone, Debug)]
 pub struct FrontendOutput {
     pub tokens: Vec<Token>,
@@ -106,6 +112,7 @@ const TYPES: &[&str] = &[
 // 词法分析器
 // ---------------------------------------------------------------------------
 
+/// 字符级词法扫描器，维护当前位置与行列号。
 struct Lexer {
     chars: Vec<char>,
     pos: usize,
@@ -114,18 +121,23 @@ struct Lexer {
 }
 
 impl Lexer {
+    /// 从源码创建扫描器，初始位置 0，行列均为 1。
     fn new(src: &str) -> Self {
         Self { chars: src.chars().collect(), pos: 0, line: 1, col: 1 }
     }
+    /// 是否已扫描到源码末尾。
     fn eof(&self) -> bool {
         self.pos >= self.chars.len()
     }
+    /// 查看当前字符但不前进。
     fn peek(&self) -> Option<char> {
         self.chars.get(self.pos).copied()
     }
+    /// 查看下一个字符但不前进，用于识别双字符运算符。
     fn peek2(&self) -> Option<char> {
         self.chars.get(self.pos + 1).copied()
     }
+    /// 消费当前字符，并在换行时重置列号、递增行号。
     fn bump(&mut self) -> Option<char> {
         let c = self.peek()?;
         self.pos += 1;
@@ -137,12 +149,14 @@ impl Lexer {
         }
         Some(c)
     }
+    /// 在当前位置生成一条诊断。
     fn diag(&self, message: impl Into<String>) -> Diagnostic {
         Diagnostic { line: self.line, col: self.col, message: message.into() }
     }
 }
 
 /// 把源码切成 Token 流。词法层错误（未闭合字面量/非法字符）随 Token 一起返回。
+/// - source：Lepus 源码。返回 (Token 列表, 诊断列表)；末尾追加一个 Eof token。
 pub fn lex(source: &str) -> (Vec<Token>, Vec<Diagnostic>) {
     let mut lx = Lexer::new(source);
     let mut tokens = Vec::new();
@@ -411,6 +425,7 @@ pub fn lex(source: &str) -> (Vec<Token>, Vec<Diagnostic>) {
 // ---------------------------------------------------------------------------
 
 /// 括号配对 + 基本结构检查。只报告确定的错误，避免误报合法程序。
+/// - tokens：词法 Token 流。返回诊断列表。
 fn grammar_check(tokens: &[Token]) -> Vec<Diagnostic> {
     let mut errors = Vec::new();
     let significant: Vec<&Token> = tokens
@@ -424,6 +439,7 @@ fn grammar_check(tokens: &[Token]) -> Vec<Diagnostic> {
     }
 
     // 1) 括号 / 方括号 / 花括号配对
+    // 用栈配对括号，元素为 (开口符号, 行, 列)，便于报错时定位。
     let mut stack: Vec<(String, usize, usize)> = Vec::new(); // (开口, 行, 列)
     for t in &significant {
         match t.text.as_str() {
@@ -522,6 +538,7 @@ fn grammar_check(tokens: &[Token]) -> Vec<Diagnostic> {
 /// 严格语法检验：调用 HareParse 生成的 IELR(1) parser（由 `grammar/lepus_check.gram`
 /// 定义，从官方 lepus.gram 剥离语义动作得到）。这是真正的文法驱动检验，不再是
 /// 数括号式的近似检查。
+/// - source：Lepus 源码。合法返回 Ok(())，否则返回带行列的诊断。
 pub fn strict_syntax_check(source: &str) -> Result<(), Vec<Diagnostic>> {
     match lepus_parser::check(source) {
         Ok(()) => Ok(()),
@@ -538,6 +555,7 @@ pub fn strict_syntax_check(source: &str) -> Result<(), Vec<Diagnostic>> {
 /// Lepus 的 AST 宏（$macro/$replace/宏调用）与构建选项（$!FLAG）在真实编译器里
 /// 由预处理阶段展开/替换后才进入语法分析；我们剥离了语义动作与 C++ 预处理逻辑，
 /// 生成的 parser 只能检验预处理后的源码。对这些特性降级到轻量检查，避免误报。
+/// - source：Lepus 源码。返回是否需要降级到轻量检查。
 fn needs_preprocessing(source: &str) -> bool {
     let has_macro = source.contains("$macro") || source.contains("$replace")
         || source.contains("$!");
@@ -556,20 +574,23 @@ fn needs_preprocessing(source: &str) -> bool {
     has_macro || has_macro_call || has_ct_annotation
 }
 
-/// 前端总入口：词法分析 → 严格文法检验 → 轻量结构检查。
+/// 前端总入口：词法分析 → 严格文法检验 → 轻量结构检查 → 符号分析。
 ///
 /// 严格检验由文法文件生成的 parser 完成；含预处理期特性（宏/构建选项/编译期
 /// 注解）的源码降级到轻量检查，避免误报。默认开启符号分析。
+/// - source：Lepus 源码。成功返回 FrontendOutput，失败返回带行列的诊断列表。
 #[allow(dead_code)] // 供测试与外部库调用；主程序走 analyze_with_symbols 以传配置开关
 pub fn analyze(source: &str) -> FrontendResult {
     analyze_with_symbols(source, true)
 }
 
 /// 与 [`analyze`] 相同，但可用 `symbols_enabled` 关闭符号分析（高级认字先生）。
-/// 关闭时不做名字绑定与重复声明检查，绑定表为空。
+/// - source：Lepus 源码；symbols_enabled：是否做名字绑定与重复声明检查，关闭时绑定表为空。
+/// 成功返回 FrontendOutput，失败返回诊断列表。
 pub fn analyze_with_symbols(source: &str, symbols_enabled: bool) -> FrontendResult {
     let (tokens, mut errors) = lex(source);
     if errors.is_empty() {
+        // 含预处理期特性时跳过严格 parser，避免展开前误报。
         if needs_preprocessing(source) {
             // 预处理期特性：parser 无法直接检验，交给轻量检查 + AI。
         } else if let Err(mut strict_errors) = strict_syntax_check(source) {
@@ -629,7 +650,8 @@ pub fn render_tokens(out: &FrontendOutput) -> String {
     s
 }
 
-/// 组装发给 AI 的用户消息：原文 + 行号源码 + 词法 Token 流。
+/// 组装发给 AI 的用户消息：原文 + 行号源码 + 词法 Token 流 + 符号绑定表。
+/// - source：原始源码；out：前端分析结果。返回拼好的用户消息文本。
 pub fn build_request(source: &str, out: &FrontendOutput) -> String {
     let mut s = String::new();
     s.push_str("以下是待转译的 Lepus 源程序。前端已完成词法分析与文法检查（通过）。\n");
@@ -666,6 +688,7 @@ pub fn build_request(source: &str, out: &FrontendOutput) -> String {
 mod tests {
     use super::*;
 
+    /// 测试：简单程序能被正确切分出关键字/标识符/字面量。
     #[test]
     fn lex_simple_program() {
         let src = "fn main() {\n    int64 x = 42;\n    println(\"hi\");\n}\n";
@@ -679,30 +702,35 @@ mod tests {
         assert!(texts.contains(&"\"hi\""));
     }
 
+    /// 测试：未闭合花括号被检出。
     #[test]
     fn detects_unclosed_brace() {
         let errs = analyze("fn main() { int64 x = 1;").unwrap_err();
         assert!(errs.iter().any(|e| e.message.contains("未闭合")));
     }
 
+    /// 测试：未闭合字符串字面量被检出。
     #[test]
     fn detects_unclosed_string() {
         let errs = analyze("fn main() { println(\"oops); }").unwrap_err();
         assert!(errs.iter().any(|e| e.message.contains("未闭合")));
     }
 
+    /// 测试：fn 后缺函数名被检出。
     #[test]
     fn detects_fn_without_name() {
         let errs = analyze("fn () { return; }").unwrap_err();
         assert!(errs.iter().any(|e| e.message.contains("函数名")));
     }
 
+    /// 测试：括号不匹配/未闭合被检出。
     #[test]
     fn detects_mismatched_paren() {
         let errs = analyze("fn main() { if (true { } }").unwrap_err();
         assert!(errs.iter().any(|e| e.message.contains("括号不匹配") || e.message.contains("未闭合")));
     }
 
+    /// 测试：注释与属性被正确识别为 Token。
     #[test]
     fn comments_and_attrs_are_tokens() {
         let src = "#export(\"work\")\n@MoveOnly\n/* c */ fn work(int64 seed) -> int64 { return seed; } // tail\n";
@@ -712,6 +740,7 @@ mod tests {
         assert!(out.tokens.iter().any(|t| t.kind == TokenKind::Comment));
     }
 
+    /// 测试：用户消息包含源码与 Token 流。
     #[test]
     fn request_contains_source_and_tokens() {
         let src = "fn main() { int64 x = 1; }";
@@ -723,6 +752,7 @@ mod tests {
         assert!(req.contains("IDENT"));
     }
 
+    /// 测试：宏语法被切分为 MACRO token 并在请求中提示 AI。
     #[test]
     fn lex_macro_syntax() {
         let src = "$macro DOUBLE(x) -> expr {\n    $let y = x + x;\n    $if (y > 0) { $set y = $!FLAG; }\n    y\n}\nfn main() { println(\"{}\", $DOUBLE(21)); }\n";
@@ -742,6 +772,7 @@ mod tests {
         assert!(req.contains("宏处理规则"));
     }
 
+    /// 测试：`$` 即使写法非常规也不会触发“非法字符”。
     #[test]
     fn dollar_is_never_illegal_char() {
         // 即使写法非常规，也不能让 `$` 触发“非法字符”而拦截 AI 请求。
@@ -750,6 +781,7 @@ mod tests {
         assert!(out.tokens.iter().any(|t| t.kind == TokenKind::Macro && t.text == "$"));
     }
 
+    /// 测试：严格 parser 能拒绝明显语法错误。
     #[test]
     fn strict_parser_rejects_bad_syntax() {
         // 严格文法检验（HareParse 生成的 IELR parser）必须拒绝明显语法错误。
@@ -766,6 +798,7 @@ mod tests {
         }
     }
 
+    /// 测试：严格 parser 能接受合法程序。
     #[test]
     fn strict_parser_accepts_valid_syntax() {
         let valid = [
@@ -779,6 +812,7 @@ mod tests {
         }
     }
 
+    /// 测试：预处理期特性降级到轻量检查，避免误报。
     #[test]
     fn preprocessing_features_degrade_to_lightweight() {
         // 宏/构建选项等预处理期特性，严格 parser 无法直接检验，应降级放行。
