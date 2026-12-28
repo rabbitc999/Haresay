@@ -10,6 +10,10 @@ use anyhow::{anyhow, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
 
+// ---------------------------------------------------------------------------
+// 对话数据模型
+// ---------------------------------------------------------------------------
+
 /// 对话消息角色：system（系统）、user（用户）、assistant（助手），序列化为小写。
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "lowercase")]
@@ -22,7 +26,9 @@ pub enum Role {
 /// 一条对话消息：角色 + 文本内容。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Message {
+    /// 消息发送方角色，决定序列化后的 `role` 字段。
     pub role: Role,
+    /// 消息正文，直接作为请求 JSON 的 `content` 字段发送。
     pub content: String,
 }
 
@@ -40,6 +46,10 @@ impl Message {
         Self { role: Role::Assistant, content: text.into() }
     }
 }
+
+// ---------------------------------------------------------------------------
+// 请求与响应协议体
+// ---------------------------------------------------------------------------
 
 /// DeepSeek-style thinking switch: `{"type": "enabled"}` / `{"type": "disabled"}`.
 #[derive(Serialize)]
@@ -91,9 +101,10 @@ struct Usage {
     completion_tokens: Option<u64>,
 }
 
-/// Parsed result of one chat completion.
+/// 一次非流式 chat completion 的解析结果：正文、思维链、结束原因与 token 用量。
 #[derive(Debug, Clone, Default)]
 pub struct ChatOutcome {
+    /// 首个 choice 的 `message.content`，缺失时为空串。
     pub text: String,
     /// Full chain-of-thought text returned in `reasoning_content` (empty when
     /// thinking is disabled or the model returns none). Kept verbatim so the
@@ -101,10 +112,17 @@ pub struct ChatOutcome {
     pub reasoning: String,
     /// Number of characters in `reasoning` (kept for compact logging/compat).
     pub reasoning_chars: usize,
+    /// 服务端给出的结束原因，例如 `stop` 或 `length`。
     pub finish_reason: Option<String>,
+    /// 输入 token 数，响应未携带 usage 时按 0 处理。
     pub prompt_tokens: u64,
+    /// 输出 token 数，响应未携带 usage 时按 0 处理。
     pub completion_tokens: u64,
 }
+
+// ---------------------------------------------------------------------------
+// HTTP 客户端
+// ---------------------------------------------------------------------------
 
 /// OpenAI 兼容客户端：持有 HTTP 客户端、端点、密钥与生成参数。
 #[derive(Clone)]
@@ -166,6 +184,10 @@ impl Client {
     /// - messages：完整对话消息列表。
     /// 返回 ChatOutcome（正文、思维链、token 用量、结束原因）。
     /// 密钥为空、HTTP 非 2xx、无 choices 或 JSON 解析失败时返回 Err。
+    ///
+    /// 这是请求路径上对服务端响应做解析的唯一入口：choices、message 与 usage
+    /// 全部通过 `into_iter().next()` 与 `Option` 兜底处理，不按下标取值，
+    /// 畸形或截断的响应只会返回 Err 或空字段，不会让进程 panic。
     pub async fn chat(&self, messages: &[Message]) -> Result<ChatOutcome> {
         // 提前校验密钥，避免发出注定被 401 拒绝的请求。
         if self.api_key.trim().is_empty() {

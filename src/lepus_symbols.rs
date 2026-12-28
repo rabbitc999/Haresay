@@ -19,13 +19,15 @@
 use crate::lepus_frontend::{Token, TokenKind};
 
 // ---------------------------------------------------------------------------
-// 数据模型
+// 数据模型：诊断、符号与绑定
 // ---------------------------------------------------------------------------
 
 /// 诊断级别：Error 会拦截请求，Warning 只随绑定表发给 AI 参考。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Severity {
+    /// 确定错误，直接拦下请求并返回给调用方。
     Error,
+    /// 仅供参考的提示，随绑定表发给 AI。
     Warning,
 }
 
@@ -42,9 +44,13 @@ impl Severity {
 /// 符号分析诊断：行号、列号、级别与消息。
 #[derive(Clone, Debug)]
 pub struct SymbolDiagnostic {
+    /// 诊断所在行号，从 1 开始。
     pub line: usize,
+    /// 诊断所在列号，从 1 开始。
     pub col: usize,
+    /// 决定该诊断是否拦截请求。
     pub severity: Severity,
+    /// 可读的诊断说明。
     pub message: String,
 }
 
@@ -58,10 +64,15 @@ impl SymbolDiagnostic {
 /// 符号类别：函数、形参、局部变量、全局变量、类型名。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SymbolKind {
+    /// 函数声明。
     Function,
+    /// 函数形参。
     Parameter,
+    /// 函数或块内的局部变量。
     Local,
+    /// 全局作用域变量。
     Global,
+    /// struct / enum / trait 等类型名。
     TypeName,
 }
 
@@ -81,13 +92,21 @@ impl SymbolKind {
 /// 一个符号声明：id、名字、类别、所属作用域/owner、位置与形参序号。
 #[derive(Clone, Debug)]
 pub struct Symbol {
+    /// 符号表中的唯一编号，在绑定表里以 `S<n>` 展示。
     pub id: usize,
+    /// 声明的标识符名字。
     pub name: String,
+    /// 符号类别。
     pub kind: SymbolKind,
+    /// 所属作用域 id。
     pub scope: usize,
+    /// 所属函数或类型的可读名字（全局为 `global`）。
     pub owner: String,
+    /// 声明所在行号，从 1 开始。
     pub line: usize,
+    /// 声明所在列号，从 1 开始。
     pub col: usize,
+    /// 形参在参数表中的位置，非形参为 None。
     pub param_index: Option<usize>,
 }
 
@@ -107,11 +126,17 @@ impl Symbol {
 /// 绑定类别：声明、引用、未解析、成员、路径段、内建。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BindingKind {
+    /// 声明出现位置。
     Declaration,
+    /// 引用到已声明符号。
     Use,
+    /// 当前作用域未找到声明的标识符。
     Unresolved,
+    /// `obj.field` 形式的成员访问，不参与名字解析。
     Member,
+    /// `X::Y::name` 形式的命名空间路径段。
     PathSegment,
+    /// 命中内建白名单的名字。
     Builtin,
 }
 
@@ -135,18 +160,26 @@ pub struct Binding {
     /// 该标识符在词法 Token 流中的位置（供将来做精确诊断 / 高亮）。
     #[allow(dead_code)]
     pub token_index: usize,
+    /// 该次出现的标识符文本。
     pub name: String,
+    /// 出现位置的行号，从 1 开始。
     pub line: usize,
+    /// 出现位置的列号，从 1 开始。
     pub col: usize,
+    /// 指向的符号 id；内建、成员与未解析绑定为 None。
     pub symbol: Option<usize>,
+    /// 绑定类别，决定该次出现如何渲染进提示词。
     pub kind: BindingKind,
 }
 
 /// 符号分析结果：符号表、绑定表、诊断列表与降级标记。
 #[derive(Clone, Debug, Default)]
 pub struct SymbolTable {
+    /// 全部符号声明，下标即符号 id。
     pub symbols: Vec<Symbol>,
+    /// 全部标识符出现及其绑定目标。
     pub bindings: Vec<Binding>,
+    /// 分析过程中产生的 Error / Warning 诊断。
     pub diagnostics: Vec<SymbolDiagnostic>,
     /// 含宏语法时整体降级：不产出绑定与诊断，避免展开前的符号误判。
     pub degraded: bool,
@@ -199,7 +232,7 @@ fn is_builtin(name: &str) -> bool {
 }
 
 // ---------------------------------------------------------------------------
-// 分析器
+// 作用域栈与分析器
 // ---------------------------------------------------------------------------
 
 /// 符号分析器：持有 Token 流、符号表、作用域栈与若干状态机标志。
@@ -250,9 +283,17 @@ impl<'a> Analyzer<'a> {
         *self.stack.last().unwrap_or(&0)
     }
 
-    /// 返回当前作用域的 owner 名字（来自函数/类型声明）。
+    /// 返回当前作用域的 owner 名字（来自函数/类型声明）；作用域缺失时退回 global。
     fn current_owner(&self) -> String {
-        self.scopes[self.current_scope()].owner.clone()
+        self.scopes
+            .get(self.current_scope())
+            .map(|sc| sc.owner.clone())
+            .unwrap_or_else(|| "global".to_string())
+    }
+
+    /// 按符号 id 查名字；id 越界时返回 None。
+    fn symbol_name(&self, id: usize) -> Option<&str> {
+        self.table.symbols.get(id).map(|s| s.name.as_str())
     }
 
     /// 压入新作用域：以当前作用域为父，分配递增 id。
@@ -283,35 +324,39 @@ impl<'a> Analyzer<'a> {
         param_index: Option<usize>,
     ) -> usize {
         // 只在同一作用域查重；外层同名视为遮蔽而非错误。
-        let dup = self.scopes[scope]
-            .symbols
-            .iter()
-            .find(|&&sid| self.table.symbols[sid].name == name)
-            .copied();
+        // 作用域或符号 id 越界时直接跳过查重，不触发下标 panic。
+        let dup = self.scopes.get(scope).and_then(|sc| {
+            sc.symbols
+                .iter()
+                .find(|&&sid| self.symbol_name(sid) == Some(name.as_str()))
+                .copied()
+        });
 
         if let Some(prev) = dup {
-            let pk = self.table.symbols[prev].kind;
-            let (pl, pc) = (self.table.symbols[prev].line, self.table.symbols[prev].col);
-            let both_value = matches!(pk, SymbolKind::Local | SymbolKind::Parameter)
-                && matches!(kind, SymbolKind::Local | SymbolKind::Parameter);
-            // 同类值重复声明 = 确定错误。
-            if both_value && pk == kind {
-                self.table.diagnostics.push(SymbolDiagnostic {
-                    line,
-                    col,
-                    severity: Severity::Error,
-                    message: format!("同一作用域内重复声明 `{}`（首次声明在 {}:{}）", name, pl, pc),
-                });
-            // 跨类别的值声明视为遮蔽，只报 Warning。
-            } else if both_value {
-                self.table.diagnostics.push(SymbolDiagnostic {
-                    line,
-                    col,
-                    severity: Severity::Warning,
-                    message: format!("`{}` 遮蔽了外层声明（{:?} at {}:{}）", name, pk, pl, pc),
-                });
+            if let Some(psym) = self.table.symbols.get(prev) {
+                let pk = psym.kind;
+                let (pl, pc) = (psym.line, psym.col);
+                let both_value = matches!(pk, SymbolKind::Local | SymbolKind::Parameter)
+                    && matches!(kind, SymbolKind::Local | SymbolKind::Parameter);
+                // 同类值重复声明 = 确定错误。
+                if both_value && pk == kind {
+                    self.table.diagnostics.push(SymbolDiagnostic {
+                        line,
+                        col,
+                        severity: Severity::Error,
+                        message: format!("同一作用域内重复声明 `{}`（首次声明在 {}:{}）", name, pl, pc),
+                    });
+                // 跨类别的值声明视为遮蔽，只报 Warning。
+                } else if both_value {
+                    self.table.diagnostics.push(SymbolDiagnostic {
+                        line,
+                        col,
+                        severity: Severity::Warning,
+                        message: format!("`{}` 遮蔽了外层声明（{:?} at {}:{}）", name, pk, pl, pc),
+                    });
+                }
+                // 函数 / 类型同名不报：Lepus 可能支持重载或前向声明。
             }
-            // 函数 / 类型同名不报：Lepus 可能支持重载或前向声明。
         }
 
         let id = self.table.symbols.len();
@@ -325,7 +370,9 @@ impl<'a> Analyzer<'a> {
             col,
             param_index,
         });
-        self.scopes[scope].symbols.push(id);
+        if let Some(sc) = self.scopes.get_mut(scope) {
+            sc.symbols.push(id);
+        }
         self.table.bindings.push(Binding {
             token_index,
             name,
@@ -343,11 +390,16 @@ impl<'a> Analyzer<'a> {
         let mut found = None;
         let mut cur = self.current_scope();
         loop {
-            if let Some(&sid) = self.scopes[cur].symbols.iter().find(|&&sid| self.table.symbols[sid].name == name) {
+            if let Some(sid) = self.scopes.get(cur).and_then(|sc| {
+                sc.symbols
+                    .iter()
+                    .find(|&&sid| self.symbol_name(sid) == Some(name.as_str()))
+                    .copied()
+            }) {
                 found = Some(sid);
                 break;
             }
-            match self.scopes[cur].parent {
+            match self.scopes.get(cur).and_then(|sc| sc.parent) {
                 Some(p) => cur = p,
                 None => break,
             }
@@ -413,12 +465,21 @@ impl<'a> Analyzer<'a> {
 
     /// 取有效 Token 序列第 k 项的词素；越界返回 None。
     fn text_at(&self, sig: &[usize], k: usize) -> Option<&str> {
-        sig.get(k).map(|&i| self.tokens[i].text.as_str())
+        sig.get(k)
+            .and_then(|&i| self.tokens.get(i))
+            .map(|t| t.text.as_str())
     }
 
     /// 取有效 Token 序列第 k 项的类别；越界返回 None。
     fn kind_at(&self, sig: &[usize], k: usize) -> Option<TokenKind> {
-        sig.get(k).map(|&i| self.tokens[i].kind)
+        sig.get(k).and_then(|&i| self.tokens.get(i)).map(|t| t.kind)
+    }
+
+    /// 取有效 Token 序列第 k 项的 (Token 下标, 词素, 行, 列)；越界返回 None。
+    fn token_at(&self, sig: &[usize], k: usize) -> Option<(usize, String, usize, usize)> {
+        let &ni = sig.get(k)?;
+        let tok = self.tokens.get(ni)?;
+        Some((ni, tok.text.clone(), tok.line, tok.col))
     }
 
     /// 跳过从 `k` 开始的 `<...>` 泛型参数（配对尖括号），返回尖括号之后的索引。
@@ -456,11 +517,8 @@ impl<'a> Analyzer<'a> {
 
         let mut k = 0usize;
         while k < sig.len() {
-            let idx = sig[k];
-            let tok = &self.tokens[idx];
-            let kind = tok.kind;
-            let text = tok.text.clone();
-            let (line, col) = (tok.line, tok.col);
+            let Some((idx, text, line, col)) = self.token_at(&sig, k) else { break; };
+            let kind = self.kind_at(&sig, k).unwrap_or(TokenKind::Eof);
 
             // 非标识符会清掉「跳过下一个标识符」的标记。
             // 非标识符会中断“跳过下一个标识符”的状态。
@@ -472,9 +530,10 @@ impl<'a> Analyzer<'a> {
                 TokenKind::Keyword => match text.as_str() {
                     "fn" => {
                         if self.kind_at(&sig, k + 1) == Some(TokenKind::Ident) {
-                            let ni = sig[k + 1];
-                            let name = self.tokens[ni].text.clone();
-                            let (nl, nc) = (self.tokens[ni].line, self.tokens[ni].col);
+                            let Some((ni, name, nl, nc)) = self.token_at(&sig, k + 1) else {
+                                k += 1;
+                                continue;
+                            };
                             self.fn_origin_scope = self.current_scope();
                             let owner = self.current_owner();
                             self.declare(ni, name.clone(), SymbolKind::Function, self.fn_origin_scope,
@@ -491,9 +550,10 @@ impl<'a> Analyzer<'a> {
                     }
                     "struct" | "enum" | "trait" | "interface" | "opcode" | "type" => {
                         if self.kind_at(&sig, k + 1) == Some(TokenKind::Ident) {
-                            let ni = sig[k + 1];
-                            let name = self.tokens[ni].text.clone();
-                            let (nl, nc) = (self.tokens[ni].line, self.tokens[ni].col);
+                            let Some((ni, name, nl, nc)) = self.token_at(&sig, k + 1) else {
+                                k += 1;
+                                continue;
+                            };
                             let scope = self.current_scope();
                             let owner = self.current_owner();
                             self.declare(ni, name, SymbolKind::TypeName, scope, owner, nl, nc, None);
@@ -515,12 +575,13 @@ impl<'a> Analyzer<'a> {
                     "let" | "mut" | "const" | "static" => {
                         // Lepus 样本多用 `TYPE name`；这里兜底处理 `let name = ...`。
                         if self.kind_at(&sig, k + 1) == Some(TokenKind::Ident) {
-                            let ni = sig[k + 1];
-                            let name = self.tokens[ni].text.clone();
-                            let (nl, nc) = (self.tokens[ni].line, self.tokens[ni].col);
+                            let Some((ni, name, nl, nc)) = self.token_at(&sig, k + 1) else {
+                                k += 1;
+                                continue;
+                            };
                             let scope = self.current_scope();
                             let owner = self.current_owner();
-                            let kind = if self.scopes[scope].kind == ScopeKind::Global {
+                            let kind = if self.scopes.get(scope).map(|sc| sc.kind) == Some(ScopeKind::Global) {
                                 SymbolKind::Global
                             } else {
                                 SymbolKind::Local
@@ -550,15 +611,16 @@ impl<'a> Analyzer<'a> {
                     let mut j = k + 1;
                     j = self.skip_type_args(&sig, j);
                     if self.kind_at(&sig, j) == Some(TokenKind::Ident) {
-                        let ni = sig[j];
-                        let name = self.tokens[ni].text.clone();
-                        let (nl, nc) = (self.tokens[ni].line, self.tokens[ni].col);
+                        let Some((ni, name, nl, nc)) = self.token_at(&sig, j) else {
+                            k += 1;
+                            continue;
+                        };
                         if self.in_params {
                             self.push_param(ni, name, nl, nc);
                         } else {
                             let scope = self.current_scope();
                             let owner = self.current_owner();
-                            let kind = if self.scopes[scope].kind == ScopeKind::Global {
+                            let kind = if self.scopes.get(scope).map(|sc| sc.kind) == Some(ScopeKind::Global) {
                                 SymbolKind::Global
                             } else {
                                 SymbolKind::Local
@@ -648,7 +710,7 @@ impl<'a> Analyzer<'a> {
                         self.pop_scope();
                         // 循环体结束：连同控制头作用域一起弹出，循环变量随之失效。
                         let top = self.current_scope();
-                        if self.scopes[top].kind == ScopeKind::Control {
+                        if self.scopes.get(top).map(|sc| sc.kind) == Some(ScopeKind::Control) {
                             self.stack.pop();
                         }
                     }
@@ -676,8 +738,15 @@ impl<'a> Analyzer<'a> {
     }
 }
 
+// ---------------------------------------------------------------------------
+// 对外 API 与绑定表渲染
+// ---------------------------------------------------------------------------
+
 /// 对词法 Token 流做符号与作用域分析。
 /// - tokens：前端产出的 Token 流。返回 SymbolTable；含宏语法时整体降级返回空表。
+///
+/// 分析器内部所有作用域表、符号表与 Token 流访问都经 `get` 完成，
+/// 输入 Token 序列不完整或作用域栈异常时只降级跳过，不会 panic。
 pub fn analyze(tokens: &[Token]) -> SymbolTable {
     // 含宏语法时整体降级：展开前无法可靠识别符号。
     if tokens.iter().any(|t| t.kind == TokenKind::Macro) {

@@ -14,15 +14,30 @@ use serde::Deserialize;
 use std::collections::HashMap;
 use std::path::PathBuf;
 
+// ---------------------------------------------------------------------------
+// 默认值与硬性上限
+// ---------------------------------------------------------------------------
+
 /// DeepSeek 当前模型（deepseek-flash / deepseek-v4-pro）上限：384K 输出、1M 上下文。
 pub const API_MAX_TOKENS: u32 = 393_216;   // 384K
+/// DeepSeek 当前模型的最大上下文窗口（1M token）。
 pub const API_MAX_CONTEXT: u32 = 1_048_576; // 1M
+/// 默认最大输出 token，与模型输出上限一致。
 pub const DEFAULT_MAX_TOKENS: u32 = API_MAX_TOKENS;
+/// 默认上下文窗口，与模型上下文上限一致。
 pub const DEFAULT_CONTEXT_WINDOW: u32 = API_MAX_CONTEXT;
+/// 默认自动纠错次数；加上首次生成共 5 次机会。
 pub const DEFAULT_MAX_RETRIES: u32 = 4;
+/// 单个用例的总机会数硬上限，防止配置出无限纠错循环。
 pub const HARD_MAX_ATTEMPTS: u32 = 10;
+/// HTTP 请求默认超时秒数。
 pub const DEFAULT_API_TIMEOUT_SECS: u64 = 180;
+/// 生成程序运行默认超时秒数。
 pub const DEFAULT_RUN_TIMEOUT_SECS: u64 = 15;
+
+// ---------------------------------------------------------------------------
+// 后端与产物模式
+// ---------------------------------------------------------------------------
 
 /// 目标后端：AI 把 Lepus 转成什么（rust / python / direct）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -86,6 +101,10 @@ impl Mode {
         }
     }
 }
+
+// ---------------------------------------------------------------------------
+// 完全解析后的配置
+// ---------------------------------------------------------------------------
 
 /// 完全解析后的配置。
 #[derive(Clone, Debug)]
@@ -330,6 +349,9 @@ fn parse_bool(s: &str) -> Result<bool> {
 
 /// 从默认值、环境变量、`config.toml` 和命令行参数解析配置。
 /// - flags：命令行参数键值表。返回 Config；读文件/解析 TOML/非法取值时返回 Err。
+///
+/// 请求路径的每一步都使用 `?` 或 `Option` 处理失败：配置文件缺失时退回默认值，
+/// 路径转换与密钥兜底不会越界或 panic，非法枚举、数值与 TOML 语法则逐层返回 Err。
 pub fn load(flags: &HashMap<String, String>) -> Result<Config> {
     let mut c = default_config();
 
@@ -608,6 +630,10 @@ fn apply_flags(c: &mut Config, flags: &HashMap<String, String>) -> Result<()> {
     }
     Ok(())
 }
+
+// ---------------------------------------------------------------------------
+// 配置渲染与相邻配置兜底
+// ---------------------------------------------------------------------------
 
 /// 有效配置渲染为 TOML（api_key 掩码）。
 pub fn render_toml(c: &Config) -> String {

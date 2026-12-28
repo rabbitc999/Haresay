@@ -18,18 +18,31 @@ use std::fmt::Write as _;
 /// 词法 Token 类别。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TokenKind {
+    /// 控制流与声明关键字，如 `fn`、`if`、`return`。
     Keyword,
+    /// 内建类型名，如 `int64`、`String`。
     Type,
+    /// 用户自定义标识符。
     Ident,
+    /// 十进制或十六进制整数字面量。
     IntLit,
+    /// 浮点字面量（含指数写法）。
     FloatLit,
+    /// 双引号字符串字面量。
     StringLit,
+    /// 单引号字符字面量。
     CharLit,
+    /// 单字符或双字符运算符。
     Op,
+    /// 括号、分号、逗号等标点符号。
     Punct,
-    Attribute, // `#` / `@` 引导的属性、导出指令
-    Macro,     // `$name` / `$!FLAG` 宏关键字与宏调用
+    /// `#` / `@` 引导的属性、导出指令。
+    Attribute,
+    /// `$name` / `$!FLAG` 宏关键字与宏调用。
+    Macro,
+    /// 行注释与块注释。
     Comment,
+    /// 源码结尾标记。
     Eof,
 }
 
@@ -57,17 +70,24 @@ impl TokenKind {
 /// 一个词法 Token：类别、词素与行列位置。
 #[derive(Clone, Debug)]
 pub struct Token {
+    /// 词法类别。
     pub kind: TokenKind,
+    /// 源码中的原始词素（EOF 为空串）。
     pub text: String,
+    /// 起始行号，从 1 开始。
     pub line: usize,
+    /// 起始列号，从 1 开始。
     pub col: usize,
 }
 
 /// 编译风格诊断：行号、列号与消息。
 #[derive(Clone, Debug)]
 pub struct Diagnostic {
+    /// 诊断所在行号，从 1 开始。
     pub line: usize,
+    /// 诊断所在列号，从 1 开始。
     pub col: usize,
+    /// 可直接展示给用户的错误说明。
     pub message: String,
 }
 
@@ -81,9 +101,12 @@ impl Diagnostic {
 /// 前端成功输出：Token 流、行列统计与符号表。
 #[derive(Clone, Debug)]
 pub struct FrontendOutput {
+    /// 完整 Token 流，末尾含一个 Eof token。
     pub tokens: Vec<Token>,
+    /// 源码总行数，空源码按 1 行计。
     pub line_count: usize,
-    pub token_count: usize, // 不含注释与 EOF
+    /// 有效词法 Token 数量，不含注释与 EOF。
+    pub token_count: usize,
     /// 符号与作用域分析结果（高级认字先生）：名字绑定，不含类型。
     pub symbols: crate::lepus_symbols::SymbolTable,
 }
@@ -95,6 +118,7 @@ pub type FrontendResult = Result<FrontendOutput, Vec<Diagnostic>>;
 // 关键字与内置类型
 // ---------------------------------------------------------------------------
 
+/// 词法识别用的 Lepus 关键字表。
 const KEYWORDS: &[&str] = &[
     "fn", "let", "mut", "const", "if", "else", "while", "for", "in", "return",
     "struct", "enum", "trait", "interface", "impl", "import", "as", "is",
@@ -102,6 +126,7 @@ const KEYWORDS: &[&str] = &[
     "null", "new", "self", "this", "panic", "assert", "move", "ref", "where",
 ];
 
+/// 词法识别用的 Lepus 内建类型名表。
 const TYPES: &[&str] = &[
     "int8", "int16", "int32", "int64", "uint8", "uint16", "uint32", "uint64",
     "float32", "float64", "bool", "char", "byte", "void", "any", "String",
@@ -163,7 +188,8 @@ pub fn lex(source: &str) -> (Vec<Token>, Vec<Diagnostic>) {
     let mut errors = Vec::new();
 
     while !lx.eof() {
-        let c = lx.peek().unwrap();
+        // 用模式匹配取当前字符，不假设 peek 必然成功。
+        let Some(c) = lx.peek() else { break; };
 
         // 空白
         if c.is_whitespace() {
@@ -285,8 +311,8 @@ pub fn lex(source: &str) -> (Vec<Token>, Vec<Diagnostic>) {
             let mut s = String::new();
             let mut is_float = false;
             if c == '0' && lx.peek2().map(|x| x == 'x' || x == 'X').unwrap_or(false) {
-                s.push(lx.bump().unwrap()); // 0
-                s.push(lx.bump().unwrap()); // x
+                if let Some(ch) = lx.bump() { s.push(ch); } // 0
+                if let Some(ch) = lx.bump() { s.push(ch); } // x
                 while let Some(ch) = lx.peek() {
                     if ch.is_ascii_hexdigit() {
                         s.push(ch);
@@ -352,9 +378,9 @@ pub fn lex(source: &str) -> (Vec<Token>, Vec<Diagnostic>) {
         // 不是标识符也照常产出 MACRO token，绝不因为宏写法而误报非法字符。
         if c == '$' {
             let mut s = String::new();
-            s.push(lx.bump().unwrap()); // $
+            if let Some(ch) = lx.bump() { s.push(ch); } // $
             if lx.peek() == Some('!') {
-                s.push(lx.bump().unwrap()); // $!FLAG 形式
+                if let Some(ch) = lx.bump() { s.push(ch); } // $!FLAG 形式
             }
             while let Some(ch) = lx.peek() {
                 if ch.is_ascii_alphanumeric() || ch == '_' {
@@ -503,7 +529,7 @@ fn grammar_check(tokens: &[Token]) -> Vec<Diagnostic> {
                 let mut in_impl = false;
                 while j > 0 {
                     j -= 1;
-                    let p = significant[j];
+                    let Some(p) = significant.get(j) else { break; };
                     if matches!(p.text.as_str(), ";" | "{" | "}") {
                         break;
                     }
@@ -535,6 +561,9 @@ fn grammar_check(tokens: &[Token]) -> Vec<Diagnostic> {
     errors
 }
 
+// 严格检验与降级判定
+// ---------------------------------------------------------------------------
+
 /// 严格语法检验：调用 HareParse 生成的 IELR(1) parser（由 `grammar/lepus_check.gram`
 /// 定义，从官方 lepus.gram 剥离语义动作得到）。这是真正的文法驱动检验，不再是
 /// 数括号式的近似检查。
@@ -563,7 +592,8 @@ fn needs_preprocessing(source: &str) -> bool {
     let has_macro_call = {
         let bytes = source.as_bytes();
         (0..bytes.len().saturating_sub(1)).any(|i| {
-            bytes[i] == b'$' && (bytes[i + 1].is_ascii_alphabetic() || bytes[i + 1] == b'_')
+            bytes.get(i) == Some(&b'$')
+                && bytes.get(i + 1).map(|b| b.is_ascii_alphabetic() || *b == b'_').unwrap_or(false)
         })
     };
     // 编译期注解 @Borrow/@Export 也依赖预处理
@@ -587,6 +617,10 @@ pub fn analyze(source: &str) -> FrontendResult {
 /// 与 [`analyze`] 相同，但可用 `symbols_enabled` 关闭符号分析（高级认字先生）。
 /// - source：Lepus 源码；symbols_enabled：是否做名字绑定与重复声明检查，关闭时绑定表为空。
 /// 成功返回 FrontendOutput，失败返回诊断列表。
+///
+/// 请求路径先跑词法分析，再按源码是否含预处理期特性选择严格 IELR(1) 文法检查
+/// 或轻量结构检查；只有 Error 级符号诊断会拦下请求，Warning 随绑定表交给 AI。
+/// 所有阶段均以诊断或 Result 表达失败，不使用 panic。
 pub fn analyze_with_symbols(source: &str, symbols_enabled: bool) -> FrontendResult {
     let (tokens, mut errors) = lex(source);
     if errors.is_empty() {

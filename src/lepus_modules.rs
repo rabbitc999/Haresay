@@ -12,14 +12,26 @@
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
+// ---------------------------------------------------------------------------
+// 模块数据模型
+// ---------------------------------------------------------------------------
+
 /// 已加载模块：名字、源码、来源路径与顶层可见符号。
 #[derive(Clone, Debug)]
 pub struct Module {
+    /// 模块路径名，如 `std::core`。
     pub name: String,
+    /// 模块源码正文；读取失败时为空串。
     pub source: String,
+    /// 磁盘上的实际路径；内嵌或读取失败时为 None。
     pub path: Option<PathBuf>,
+    /// 排序去重后的顶层可见符号列表。
     pub symbols: Vec<String>,
 }
+
+// ---------------------------------------------------------------------------
+// import / module 指令解析
+// ---------------------------------------------------------------------------
 
 /// 从源码里解析 `import X::Y;` 声明（参考原工程 lepus_module.hpp 的 directive）。
 /// 去掉注释与字符串内容后按分号切分，只认行首的 `import <module-path>;`。
@@ -77,28 +89,54 @@ fn is_module_path(s: &str) -> bool {
 fn mask_comments_and_strings(source: &str) -> String {
     let chars: Vec<char> = source.chars().collect();
     let mut out = chars.clone();
-    let mut i = 0;
     let n = chars.len();
-    // 用空格替换原字符，保持长度与行列不变。
+    let mut blank = |i: usize| {
+        if let Some(slot) = out.get_mut(i) {
+            *slot = ' ';
+        }
+    };
+    let mut i = 0;
+    // 用空格替换原字符，保持长度与行列不变；读写都走 get/get_mut，杜绝下标越界。
     while i < n {
-        if chars[i] == '/' && i + 1 < n && chars[i + 1] == '/' {
-            while i < n && chars[i] != '\n' { out[i] = ' '; i += 1; }
-        } else if chars[i] == '/' && i + 1 < n && chars[i + 1] == '*' {
-            out[i] = ' '; out[i + 1] = ' '; i += 2;
-            while i < n {
-                if chars[i] == '*' && i + 1 < n && chars[i + 1] == '/' {
-                    out[i] = ' '; out[i + 1] = ' '; i += 2; break;
-                }
-                if chars[i] != '\n' { out[i] = ' '; }
+        let c = chars.get(i).copied();
+        let next = chars.get(i + 1).copied();
+        if c == Some('/') && next == Some('/') {
+            while let Some(&ch) = chars.get(i) {
+                if ch == '\n' { break; }
+                blank(i);
                 i += 1;
             }
-        } else if chars[i] == '"' || chars[i] == '\'' {
-            let quote = chars[i];
-            out[i] = ' '; i += 1;
-            while i < n {
-                if chars[i] == '\\' { out[i] = ' '; if i + 1 < n { out[i + 1] = ' '; i += 2; } else { i += 1; } continue; }
-                if chars[i] == quote { out[i] = ' '; i += 1; break; }
-                if chars[i] != '\n' { out[i] = ' '; }
+        } else if c == Some('/') && next == Some('*') {
+            blank(i);
+            blank(i + 1);
+            i += 2;
+            while let Some(&ch) = chars.get(i) {
+                if ch == '*' && chars.get(i + 1) == Some(&'/') {
+                    blank(i);
+                    blank(i + 1);
+                    i += 2;
+                    break;
+                }
+                if ch != '\n' { blank(i); }
+                i += 1;
+            }
+        } else if c == Some('"') || c == Some('\'') {
+            let quote = c;
+            blank(i);
+            i += 1;
+            while let Some(&ch) = chars.get(i) {
+                if ch == '\\' {
+                    blank(i);
+                    if chars.get(i + 1).is_some() {
+                        blank(i + 1);
+                        i += 2;
+                    } else {
+                        i += 1;
+                    }
+                    continue;
+                }
+                if Some(ch) == quote { blank(i); i += 1; break; }
+                if ch != '\n' { blank(i); }
                 i += 1;
             }
         } else {
@@ -107,6 +145,10 @@ fn mask_comments_and_strings(source: &str) -> String {
     }
     out.into_iter().collect()
 }
+
+// ---------------------------------------------------------------------------
+// 可见符号提取
+// ---------------------------------------------------------------------------
 
 /// 提取模块顶层可见符号（函数/类型/opcode/trait/全局变量/宏）。
 /// 只取顶层（花括号深度 0）的声明，且跳过 `__` 开头的内部符号。
@@ -171,6 +213,10 @@ fn is_type_name(s: &str) -> bool {
         || (s.chars().next().map(|c| c.is_ascii_uppercase()).unwrap_or(false))
 }
 
+// ---------------------------------------------------------------------------
+// 模块定位与加载
+// ---------------------------------------------------------------------------
+
 /// 模块路径 → 候选文件路径（相对搜索路径），支持 `a::b` → `a/b.lep` 与 `a/b/mod.lep`。
 pub fn module_file_candidates(name: &str) -> Vec<PathBuf> {
     let rel = name.replace("::", "/");
@@ -192,6 +238,9 @@ pub fn locate_module(name: &str, search_dirs: &[PathBuf]) -> Option<PathBuf> {
 }
 
 /// 加载一个模块：读源码 + 提取顶层可见符号；读文件失败时按空源码处理。
+///
+/// 模块内容属于提示词的不稳定区，缺失或不可读时只降级为空源码，
+/// 不会影响主请求的组装，也不会因为文件系统异常中断整个翻译流程。
 pub fn load_module(name: &str, path: &Path) -> Module {
     let source = std::fs::read_to_string(path).unwrap_or_default();
     let symbols = extract_symbols(&source);

@@ -8,24 +8,41 @@ use std::process::Stdio;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+// ---------------------------------------------------------------------------
+// 结果模型
+// ---------------------------------------------------------------------------
+
 /// 构建结果：是否成功、日志、写入的文件列表与错误信息。
 #[derive(Debug, Clone, Default)]
 pub struct BuildOutcome {
+    /// 构建是否成功完成。
     pub ok: bool,
+    /// 编译器标准输出与标准错误合并后的日志。
     pub log: String,
+    /// 实际写入工作目录的文件路径列表。
     pub files: Vec<String>,
+    /// 建目录、写文件或启动编译器失败时的原因。
     pub error: Option<String>,
 }
 
 /// 运行结果：退出码、stdout/stderr、超时标记与错误信息。
 #[derive(Debug, Clone, Default)]
 pub struct RunOutcome {
+    /// 进程退出码；被信号终止或未能启动时为 None。
     pub exit_code: Option<i32>,
+    /// 子进程标准输出，按 UTF-8 有损解码。
     pub stdout: String,
+    /// 子进程标准错误，按 UTF-8 有损解码。
     pub stderr: String,
+    /// 是否因为超过时限被强制结束。
     pub timed_out: bool,
+    /// 启动或等待子进程失败时的原因。
     pub error: Option<String>,
 }
+
+// ---------------------------------------------------------------------------
+// 子进程执行
+// ---------------------------------------------------------------------------
 
 /// 按平台返回生成的可执行文件名（Windows 带 .exe）。
 fn exe_name() -> &'static str {
@@ -57,8 +74,13 @@ pub(crate) async fn capture_with_timeout(
         });
     }
 
-    let mut out_pipe = child.stdout.take().expect("piped stdout");
-    let mut err_pipe = child.stderr.take().expect("piped stderr");
+    // 显式校验管道是否成功建立：即使前面配置了 Stdio::piped，
+    // 也不假设 take() 必然返回 Some，避免请求路径上出现 panic。
+    let (Some(mut out_pipe), Some(mut err_pipe)) = (child.stdout.take(), child.stderr.take()) else {
+        let _ = child.kill().await;
+        let _ = child.wait().await;
+        return (None, String::new(), String::new(), false, Some("piped stdout/stderr unavailable".into()));
+    };
     let out_task = tokio::spawn(async move {
         let mut buf = Vec::new();
         let _ = out_pipe.read_to_end(&mut buf).await;
@@ -85,6 +107,10 @@ pub(crate) async fn capture_with_timeout(
     let stderr = err_task.await.map(|b| String::from_utf8_lossy(&b).to_string()).unwrap_or_default();
     (code, stdout, stderr, timed_out, None)
 }
+
+// ---------------------------------------------------------------------------
+// 构建与运行
+// ---------------------------------------------------------------------------
 
 /// 写文件；Rust 后端额外用 rustc 编译到 project/program(.exe)。
 /// - cfg：配置（后端、rustc、edition）；files：产物文件；workdir：工作目录。
@@ -172,6 +198,10 @@ pub async fn run_built(cfg: &Config, workdir: &Path, args: &[&str], stdin_data: 
         capture_with_timeout(cmd, stdin_data, Duration::from_secs(cfg.run_timeout_secs.max(1))).await;
     RunOutcome { exit_code: code, stdout, stderr, timed_out, error: err }
 }
+
+// ---------------------------------------------------------------------------
+// 输出归一化与比对
+// ---------------------------------------------------------------------------
 
 /// 归一化输出：统一换行、去掉每行行尾空白与末尾空行，用于 stdout 比对。
 pub fn normalize_output(s: &str) -> String {

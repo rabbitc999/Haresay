@@ -13,6 +13,10 @@ use crate::config::Config;
 use std::sync::OnceLock;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+// ---------------------------------------------------------------------------
+// 实时事实采集与渲染
+// ---------------------------------------------------------------------------
+
 /// 收集运行时事实为 `label: value` 对，按展示顺序返回。
 pub fn collect() -> Vec<(String, String)> {
     let mut out: Vec<(String, String)> = Vec::new();
@@ -95,6 +99,10 @@ pub fn render(cfg: &Config) -> String {
     s
 }
 
+// ---------------------------------------------------------------------------
+// 工具链版本探测
+// ---------------------------------------------------------------------------
+
 /// Versions of the toolchains the generated code will actually run on.
 /// Probed once per process and cached (config is fixed for a session).
 /// - cfg：配置中的工具链路径。返回 (标签, 版本) 列表。
@@ -170,6 +178,10 @@ fn tool_version(program: &str, args: &[&str]) -> Option<String> {
         .find(|l| !l.is_empty())
         .map(|l| l.chars().take(120).collect())
 }
+
+// ---------------------------------------------------------------------------
+// 时间、系统与编码辅助
+// ---------------------------------------------------------------------------
 
 /// 返回 `YYYY-MM-DD HH:MM:SS UTC` 格式的当前时间，不依赖 chrono。
 fn utc_now() -> String {

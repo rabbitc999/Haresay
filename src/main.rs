@@ -18,7 +18,7 @@ mod lepus_modules;
 mod prompt;
 mod runner;
 
-use anyhow::{anyhow, bail, Result};
+use anyhow::{anyhow, bail, Context, Result};
 use client::{ChatOutcome, Client, Message};
 use config::{Backend, Config, Mode};
 use lepus_frontend::Diagnostic;
@@ -36,23 +36,26 @@ const CASES_JSON: &str = include_str!("../tests/cases.json");
 
 /// 解析后的命令行参数：带值选项、布尔开关与位置参数。
 struct Args {
+    /// `--key=value` / `--key value` / `-o` 形式的带值选项。
     flags: HashMap<String, String>,
+    /// `--bare`、`--help`、`--show-reasoning` 等无值开关。
     bools: HashSet<String>,
+    /// 未归入任何选项的位置参数。
     positional: Vec<String>,
 }
 
 impl Args {
     /// 解析 argv：支持 -o/-h、`--key=value`、`--key value`、布尔开关与位置参数。
+    /// 所有下标访问均通过 `get` 完成，缺参时只记录空值而不 panic。
     fn parse(raw: &[String]) -> Self {
         let mut flags = HashMap::new();
         let mut bools = HashSet::new();
         let mut positional = Vec::new();
         let mut i = 0;
-        while i < raw.len() {
-            let a = &raw[i];
+        while let Some(a) = raw.get(i) {
             if a == "-o" {
-                if i + 1 < raw.len() {
-                    flags.insert("o".to_string(), raw[i + 1].clone());
+                if let Some(next) = raw.get(i + 1) {
+                    flags.insert("o".to_string(), next.clone());
                     i += 1;
                 }
             } else if a == "-h" {
@@ -62,9 +65,13 @@ impl Args {
                     flags.insert(k.to_string(), v.to_string());
                 } else if matches!(rest, "bare" | "help" | "show-reasoning") {
                     bools.insert(rest.to_string());
-                } else if i + 1 < raw.len() && !raw[i + 1].starts_with("--") {
-                    flags.insert(rest.to_string(), raw[i + 1].clone());
-                    i += 1;
+                } else if let Some(next) = raw.get(i + 1) {
+                    if !next.starts_with("--") {
+                        flags.insert(rest.to_string(), next.clone());
+                        i += 1;
+                    } else {
+                        flags.insert(rest.to_string(), String::new());
+                    }
                 } else {
                     flags.insert(rest.to_string(), String::new());
                 }
@@ -88,17 +95,20 @@ impl Args {
 /// 一个评测用例：id、Lepus 源码、标准输入与期望输出。
 #[derive(Deserialize, Clone)]
 struct Case {
+    /// 用例唯一标识，用于 `--only` 筛选与产物目录命名。
     id: String,
     /// Lepus 源程序（不再接受自然语言需求）。
     source: String,
+    /// 运行程序时喂给标准输入的文本，缺省为空串。
     #[serde(default)]
     stdin: String,
+    /// 标准输出比对使用的期望结果。
     expected_stdout: String,
 }
 
-/// 从内嵌的 tests/cases.json 载入全部用例；JSON 非法时 panic。
-fn load_cases() -> Vec<Case> {
-    serde_json::from_str(CASES_JSON).expect("tests/cases.json must be valid")
+/// 从内嵌的 tests/cases.json 载入全部用例；JSON 非法时返回带上下文的 Err。
+fn load_cases() -> Result<Vec<Case>> {
+    serde_json::from_str(CASES_JSON).context("tests/cases.json must be valid")
 }
 
 /// 按逗号分隔的 id 列表筛选用例；only 为 None 时返回全部。
@@ -303,6 +313,9 @@ fn frontend_error_message(diags: &[Diagnostic]) -> String {
 ///
 /// 用户消息 = 源码 + Token 流 + import 的模块源码 + 打开的符号清单（不稳定区）。
 /// core 模块摘要在 prompt.rs 的稳定区注入，不在这里。
+///
+/// 整个请求准备过程不依赖下标访问或 panic：前端诊断以 Err 返回，
+/// 模块缺失只在不稳定区留下提示段落，不会中断主流程。
 fn prepare_request(lepus_source: &str, cfg: &Config) -> Result<String, Vec<Diagnostic>> {
     let out = lepus_frontend::analyze_with_symbols(lepus_source, cfg.symbols_enabled)?;
     let mut request = lepus_frontend::build_request(lepus_source, &out);
@@ -567,6 +580,9 @@ async fn evaluate_direct(
 /// 代码后端（rust/python）：提取 -> 构建 -> 内嵌 self-test -> AI tests -> 主运行/比对。
 /// - cfg：配置；raw：AI 回复；adir：本轮产物目录；
 /// - expected：期望 stdout；oracle_stdin：主运行的标准输入。返回 Evaluation。
+///
+/// 校验链的每一步都把失败写进 Evaluation.status/reason，不向上抛异常；
+/// 子进程由 runner 统一捕获并带超时保护，畸形回复由 extract 返回结构化错误。
 async fn evaluate_code(
     cfg: &Config,
     raw: &str,
@@ -830,6 +846,10 @@ fn build_feedback(
 
 /// 走真实 API 跑单个用例：前端门禁 -> 生成 -> 校验 -> 失败反馈纠错。
 /// 返回 CaseResult；前端错误记录在结果里而不抛异常。
+///
+/// 请求路径上的外部输入（源码、配置、回复、编译器输出、文件系统）都按安全失败处理：
+/// 前端错误写 `frontend_error.txt` 并直接返回结果，API 错误中止尝试循环并记录 api_error，
+/// 其余失败进入下一轮反馈，绝不使用会 panic 的取值方式。
 async fn run_case_api(
     client: &Client,
     cfg: &Config,
@@ -883,9 +903,10 @@ async fn run_case_api(
     // 记录整个用例过程中是否发生过上下文裁剪。
     let mut any_trimmed = false;
 
+    // 尝试循环：首次生成 + 失败反馈后的自动纠错。
+    // 每轮独立保存 prompt/response/诊断，失败时把真实诊断拼入下一轮 user 消息。
     for attempt in 1..=total_attempts {
         attempts = attempt;
-    // 尝试循环：首次生成 + 失败反馈后的自动纠错。
         let adir = out_dir.join(format!("attempt_{attempt}"));
         let _ = std::fs::create_dir_all(&adir);
 
@@ -1326,7 +1347,7 @@ fn source_from_args(args: &Args) -> Result<String> {
         return Ok(t.clone());
     }
     if let Some(id) = args.flags.get("case") {
-        let cases = load_cases();
+        let cases = load_cases()?;
         return cases
             .iter()
             .find(|c| c.id == *id)
@@ -1497,7 +1518,7 @@ async fn cmd_eval(args: &Args) -> Result<()> {
     let client = make_client(&cfg)?;
     let bare = args.has("bare");
     let total_attempts = cfg.attempts();
-    let all = load_cases();
+    let all = load_cases()?;
     let cases = select_cases(&all, args.flags.get("only").map(|s| s.as_str()));
     if cases.is_empty() {
         bail!("no cases selected");
@@ -1543,7 +1564,7 @@ async fn cmd_verify(args: &Args) -> Result<()> {
     let results_root = args.flags.get("out").map(PathBuf::from).unwrap_or_else(|| project_root().join("results"));
     let round_dir = results_root.join(&round);
     std::fs::create_dir_all(&round_dir)?;
-    let all = load_cases();
+    let all = load_cases()?;
 
     let mut pairs: Vec<(Case, PathBuf)> = Vec::new();
     if let Some(dir) = args.flags.get("dir") {
@@ -1621,32 +1642,33 @@ fn is_lepus_file(arg: &str) -> bool {
 /// 命令分派入口：解析参数并调用对应命令处理函数。
 async fn real_main() -> Result<()> {
     let raw: Vec<String> = std::env::args().skip(1).collect();
-    if raw.is_empty() {
+    // 先取出首参数；参数为空时打印帮助，不按下标直接访问 Vec。
+    let Some(first) = raw.first().cloned() else {
         print!("{}", usage());
         return Ok(());
-    }
+    };
     let args = Args::parse(&raw);
-    if args.has("help") || raw[0] == "help" || raw[0] == "-h" {
+    if args.has("help") || first == "help" || first == "-h" {
         print!("{}", usage());
         return Ok(());
     }
 
     // 拖拽 .lep 文件：直接转译。
-    if is_lepus_file(&raw[0]) {
+    if is_lepus_file(&first) {
         let mut flags = args.flags.clone();
-        flags.insert("file".to_string(), raw[0].clone());
-        let drag = Args { flags, bools: args.bools.clone(), positional: vec!["run".to_string(), raw[0].clone()] };
+        flags.insert("file".to_string(), first.clone());
+        let drag = Args { flags, bools: args.bools.clone(), positional: vec!["run".to_string(), first.clone()] };
         return cmd_run(&drag).await;
     }
 
-    match raw[0].as_str() {
+    match first.as_str() {
         "config" => {
             let cfg = config::load(&args.flags)?;
             print!("{}", config::render_toml(&cfg));
             Ok(())
         }
         "cases" => {
-            for c in load_cases() {
+            for c in load_cases()? {
                 println!("{:<24} {}", c.id, truncate(&c.source.replace('\n', " ⏎ "), 100));
             }
             Ok(())

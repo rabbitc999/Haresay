@@ -9,6 +9,10 @@ use crate::client::{Message, Role};
 use crate::config::Config;
 use anyhow::{Context, Result};
 
+// ---------------------------------------------------------------------------
+// 提示词组装
+// ---------------------------------------------------------------------------
+
 /// Read the system prompt configured for the active target.
 /// - cfg：配置，由此决定提示词路径。返回文件内容；读取失败时返回带路径的 Err。
 pub fn system_prompt(cfg: &Config) -> Result<String> {
@@ -48,6 +52,10 @@ pub fn build_messages(cfg: &Config, request: &str, bare: bool) -> Result<Vec<Mes
     messages.push(Message::user(request.to_string()));
     Ok(messages)
 }
+
+// ---------------------------------------------------------------------------
+// 会话展平与 token 估算
+// ---------------------------------------------------------------------------
 
 /// Flatten the conversation into a single text file (for inspection and for
 /// sub-agents that play the role of the model under test).
@@ -93,6 +101,9 @@ pub fn estimate_messages_tokens(messages: &[Message]) -> usize {
 /// The initial exchange (system prompt if any + the original user request) is
 /// never dropped. Returns `true` when at least one turn was removed.
 /// - messages：就地裁剪的消息列表；context_window：上下文窗口；reserve_output：为输出预留的 token。
+///
+/// 固定前缀长度通过 `first()` 判断而非直接索引，保证空消息列表也能安全返回 false；
+/// 裁剪以 `drain` 成对移除最早的 assistant/user 修复轮次，不破坏对话顺序。
 pub fn trim_context(messages: &mut Vec<Message>, context_window: u32, reserve_output: u32) -> bool {
     if context_window == 0 || messages.is_empty() {
         return false;
@@ -104,7 +115,7 @@ pub fn trim_context(messages: &mut Vec<Message>, context_window: u32, reserve_ou
     };
     // Pinned prefix: system (optional) + first user request.
     // 固定前缀 = system（可选）+ 首条 user 请求，永不裁剪。
-    let base = if messages[0].role == Role::System && messages.len() >= 2 { 2 } else { 1 };
+    let base = if messages.first().map(|m| &m.role) == Some(&Role::System) && messages.len() >= 2 { 2 } else { 1 };
     let mut trimmed = false;
     while estimate_messages_tokens(messages) > budget && messages.len() > base + 2 {
         // Drop the oldest repair turn: assistant reply followed by feedback.

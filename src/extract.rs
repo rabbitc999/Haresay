@@ -8,36 +8,53 @@
 use crate::config::{Backend, Mode};
 use serde::{Deserialize, Serialize};
 
+// ---------------------------------------------------------------------------
+// 提取结果模型
+// ---------------------------------------------------------------------------
+
 /// 一个产物源文件：相对路径 + 代码正文。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CodeFile {
+    /// 经过安全校验的相对路径，始终留在项目目录内。
     pub path: String,
+    /// 该文件对应的完整源码正文。
     pub code: String,
 }
 
 /// 一条测试：名称、标准输入、期望标准输出。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct TestSpec {
+    /// 测试名；AI 省略时按序号补 `test N`。
     #[serde(default)]
     pub name: String,
+    /// 传给程序的标准输入，可为空串。
     #[serde(default)]
     pub stdin: String,
+    /// 程序在该输入下应当打印的标准输出。
     pub expected_stdout: String,
 }
 
 /// 提取结果：源文件、测试列表以及是否含 tests 块。
 #[derive(Debug, Clone)]
 pub struct ExtractedProgram {
+    /// 写入工作目录的源文件列表。
     pub files: Vec<CodeFile>,
+    /// 从唯一 ```tests 块解析出的测试列表。
     pub tests: Vec<TestSpec>,
+    /// 回复里是否出现过 tests 块（用于区分“没有要求”与“空数组”）。
     pub has_tests_block: bool,
 }
 
 /// direct 后端的结果：AI 给出的 stdout 文本。
 #[derive(Debug, Clone)]
 pub struct DirectOutput {
+    /// 从围栏块或纯文本中提取出的 stdout。
     pub stdout: String,
 }
+
+// ---------------------------------------------------------------------------
+// 围栏块扫描与路径校验
+// ---------------------------------------------------------------------------
 
 /// 解析出的原始围栏块：info 首词、语言、可选路径与正文。
 #[derive(Debug, Clone)]
@@ -88,14 +105,17 @@ fn is_non_code_tag(token: &str) -> bool {
 }
 
 /// 扫描全文 ``` 围栏块，解析语言/路径标签并收集非空正文。
+///
+/// 逐行通过 `get` 访问，遇到未闭合围栏时直接消费到文末；
+/// 这样任意畸形回复都不会触发下标越界。
 fn parse_blocks(raw: &str) -> Vec<RawBlock> {
     let text = raw.replace("\r\n", "\n").replace('\r', "\n");
     // 统一换行，避免 CRLF 残留干扰围栏匹配。
     let lines: Vec<&str> = text.split('\n').collect();
     let mut blocks = Vec::new();
     let mut i = 0;
-    while i < lines.len() {
-        let trimmed = lines[i].trim_start();
+    while let Some(&line) = lines.get(i) {
+        let trimmed = line.trim_start();
         if let Some(rest) = trimmed.strip_prefix("```") {
             let info = rest.trim();
             let mut tokens = info.split_whitespace();
@@ -109,12 +129,12 @@ fn parse_blocks(raw: &str) -> Vec<RawBlock> {
             let mut body = String::new();
             let mut j = i + 1;
             let mut closed = false;
-            while j < lines.len() {
-                if lines[j].trim_start().starts_with("```") {
+            while let Some(&inner) = lines.get(j) {
+                if inner.trim_start().starts_with("```") {
                     closed = true;
                     break;
                 }
-                body.push_str(lines[j]);
+                body.push_str(inner);
                 body.push('\n');
                 j += 1;
             }
@@ -186,6 +206,10 @@ fn parse_tests_block(body: &str, min_tests: usize, max_tests: usize) -> Result<V
     Ok(tests)
 }
 
+// ---------------------------------------------------------------------------
+// 按后端提取产物
+// ---------------------------------------------------------------------------
+
 /// 提取 rust/python 代码块 + tests。
 /// - raw：AI 原始回复；backend / mode：目标后端与单文件/工程模式；
 /// - min_project_files：工程模式最少文件数；tests_required：是否必须有 tests 块；
@@ -203,24 +227,27 @@ pub fn extract_program(
     let blocks = parse_blocks(raw);
 
     let test_blocks: Vec<&RawBlock> = blocks.iter().filter(|b| is_tests_tag(&b.info_first)).collect();
-    let (tests, has_tests_block) = if test_blocks.is_empty() {
-        if tests_required {
+    // 用切片模式匹配区分「无 tests 块 / 恰好一个 / 多个」，避免按下标取元素。
+    let (tests, has_tests_block) = match test_blocks.as_slice() {
+        [] => {
+            if tests_required {
+                return Err((
+                    "tests_error".to_string(),
+                    format!(
+                        "the reply has no ```tests block; a JSON array of at least {min_tests} test cases \
+                         ({{\"name\", \"stdin\", \"expected_stdout\"}}) is required"
+                    ),
+                ));
+            }
+            (Vec::new(), false)
+        }
+        [only] => (parse_tests_block(&only.body, min_tests, max_tests)?, true),
+        many => {
             return Err((
                 "tests_error".to_string(),
-                format!(
-                    "the reply has no ```tests block; a JSON array of at least {min_tests} test cases \
-                     ({{\"name\", \"stdin\", \"expected_stdout\"}}) is required"
-                ),
+                format!("found {} ```tests blocks; exactly one JSON array is expected", many.len()),
             ));
         }
-        (Vec::new(), false)
-    } else if test_blocks.len() > 1 {
-        return Err((
-            "tests_error".to_string(),
-            format!("found {} ```tests blocks; exactly one JSON array is expected", test_blocks.len()),
-        ));
-    } else {
-        (parse_tests_block(&test_blocks[0].body, min_tests, max_tests)?, true)
     };
 
     // 排除 tests 与非代码标签，只保留目标后端或未标注语言的块。
@@ -242,8 +269,14 @@ pub fn extract_program(
             let chosen = candidates
                 .iter()
                 .find(|b| b.lang == Some(backend))
-                .copied()
-                .unwrap_or(candidates[0]);
+                .or_else(|| candidates.first())
+                .copied();
+            let Some(chosen) = chosen else {
+                return Err((
+                    "no_code".to_string(),
+                    format!("the reply contained no source code block for the requested backend ({})", backend.name()),
+                ));
+            };
             vec![CodeFile { path: default_entry(backend).to_string(), code: chosen.body.clone() }]
         }
         // 工程模式：每个块都要带相对路径，重复路径后写覆盖前写。
@@ -304,16 +337,19 @@ pub fn extract_direct(raw: &str) -> Result<DirectOutput, (String, String)> {
     let text = raw.replace("\r\n", "\n").replace('\r', "\n");
     let lines: Vec<&str> = text.split('\n').collect();
     let mut i = 0;
-    while i < lines.len() {
-        let trimmed = lines[i].trim_start();
+    while let Some(&line) = lines.get(i) {
+        let trimmed = line.trim_start();
         if let Some(rest) = trimmed.strip_prefix("```") {
             let info = rest.trim().to_ascii_lowercase();
             let first = info.split_whitespace().next().unwrap_or("").to_string();
             if first.is_empty() || matches!(first.as_str(), "text" | "txt" | "output" | "stdout" | "result" | "plain") {
                 let mut body = String::new();
                 let mut j = i + 1;
-                while j < lines.len() && !lines[j].trim_start().starts_with("```") {
-                    body.push_str(lines[j]);
+                while let Some(&inner) = lines.get(j) {
+                    if inner.trim_start().starts_with("```") {
+                        break;
+                    }
+                    body.push_str(inner);
                     body.push('\n');
                     j += 1;
                 }
