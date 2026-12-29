@@ -1,4 +1,4 @@
-Lepus 标准库 std::core API 参考（人工维护，函数体省略，按签名调用；类型方法归并在大括号内）：
+Lepus 标准库 std::core API 参考（人工维护，函数体省略，按签名调用；类型方法归并在大括号内）
   // 查询 T 在当前 Lepus 值存储中的字节数；不访问对象，也不返回动态分配占用。
   fn rawSize<T>() -> int64
   // 读取一行标准输入，保留空格，去掉 LF/CRLF；EOF 返回空串，空行也返回空串。
@@ -182,11 +182,11 @@ Lepus 标准库 std::core API 参考（人工维护，函数体省略，按签�
   fn listIterMut<T>(List<T> &mut source) -> Iter<T &mut>
   // setIntoIter 迭代操作。
   fn setIntoIter<T>(Set<T> &mut source) -> Iter<T>
-  // 借用集合建立迭代器：把元素快照进迭代器状态，来源集合保持不变。
+  // 借用集合建立迭代器，把元素快照进迭代器状态，来源集合保持不变。
   fn setIter<T>(Set<T> &const source) -> Iter<T>
   // mapIntoIter 迭代操作。
   fn mapIntoIter<K,V>(Map<K,V> &mut source) -> Iter<Pair<K,V>>
-  // 借用映射建立迭代器：把 Pair<K,V> 键值对快照进迭代器状态，来源映射保持不变。
+  // 借用映射建立迭代器，把 Pair<K,V> 键值对快照进迭代器状态，来源映射保持不变。
   fn mapIter<K,V>(Map<K,V> &const source) -> Iter<Pair<K,V>>
   // fromSpan 迭代操作。
   fn fromSpan<T>(T &const source, int64 length) -> Iter<T &const>
@@ -792,7 +792,7 @@ Lepus 标准库 std::core API 参考（人工维护，函数体省略，按签�
   }
 
   struct Receive {
-    // 通道接收结果：status 为零时 value 有效。
+    // 通道接收结果，status 为零时 value 有效。
     // 本次接收是否成功。
     fn isReady() -> bool
   }
